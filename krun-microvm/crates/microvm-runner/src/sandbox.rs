@@ -233,15 +233,16 @@ fn apply_linux_sandbox(cfg: &RunnerConfig) -> Result<()> {
 
         // Console log, supervisor sock, net sock parent dirs (RW only inside dedicated runtime dirs,
         // never exposing shared temp/system directories like `/tmp`)
-        for rw_opt in [&cfg.console_log_path, &cfg.supervisor_sock_path] {
-            if let Some(p) = rw_opt {
-                if p.exists() {
-                    add_path_rule(p, LL_ALL_V1, LL_RW_FILE)?;
-                }
-                if let Some(parent) = p.parent() {
-                    if is_dedicated_runtime_dir(parent) {
-                        add_path_rule(parent, LL_ALL_V1, LL_RW_FILE)?;
-                    }
+        for p in [&cfg.console_log_path, &cfg.supervisor_sock_path]
+            .into_iter()
+            .flatten()
+        {
+            if p.exists() {
+                add_path_rule(p, LL_ALL_V1, LL_RW_FILE)?;
+            }
+            if let Some(parent) = p.parent() {
+                if is_dedicated_runtime_dir(parent) {
+                    add_path_rule(parent, LL_ALL_V1, LL_RW_FILE)?;
                 }
             }
         }
