@@ -1,3 +1,4 @@
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 //! Watchdog and hypervisor resilience interceptor.
 //!
 //! On macOS Apple Silicon (Hypervisor.framework), shutting down an SMP multi-vCPU
