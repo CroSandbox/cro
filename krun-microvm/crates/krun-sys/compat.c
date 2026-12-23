@@ -1,8 +1,15 @@
 // Weak compatibility fallback implementations for libkrun FFI functions
 // that may not be present in older versions of libkrun.dylib (e.g. Homebrew 1.19.4).
 
+#include <errno.h>
 #include <stddef.h>
 #include <stdbool.h>
+
+extern int krun_add_vsock_port(
+    unsigned int ctx_id,
+    unsigned int port,
+    const char *c_filepath
+);
 
 extern int krun_add_disk3(
     unsigned int ctx_id,
@@ -70,5 +77,52 @@ int krun_has_feature(unsigned long long feature) {
 __attribute__((weak))
 int krun_get_max_vcpus(void) {
     return 32;
+}
+
+__attribute__((weak))
+int krun_set_reset_exit_code(unsigned int ctx_id, unsigned char code) {
+    (void)ctx_id;
+    (void)code;
+    return 0;
+}
+
+__attribute__((weak))
+int krun_set_gpu_render_server_fd(unsigned int ctx_id, int render_server_fd) {
+    (void)ctx_id;
+    (void)render_server_fd;
+    return -ENOSYS;
+}
+
+__attribute__((weak))
+int krun_set_nested_virt(unsigned int ctx_id, bool enabled) {
+    (void)ctx_id;
+    (void)enabled;
+    return -ENOSYS;
+}
+
+__attribute__((weak))
+int krun_add_vsock_port2(
+    unsigned int ctx_id,
+    unsigned int port,
+    const char *c_filepath,
+    bool listen
+) {
+    if (listen) {
+        return -ENOSYS;
+    }
+    return krun_add_vsock_port(ctx_id, port, c_filepath);
+}
+
+__attribute__((weak))
+int krun_disable_implicit_vsock(unsigned int ctx_id) {
+    (void)ctx_id;
+    return -ENOSYS;
+}
+
+__attribute__((weak))
+int krun_add_vsock(unsigned int ctx_id, unsigned int tsi_features) {
+    (void)ctx_id;
+    (void)tsi_features;
+    return -ENOSYS;
 }
 

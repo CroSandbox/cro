@@ -239,3 +239,33 @@ int krun_get_max_vcpus(void) {
     return 32;
 }
 
+int krun_set_reset_exit_code(unsigned int ctx_id, unsigned char code) {
+    (void)ctx_id; (void)code;
+    return 0;
+}
+
+int krun_set_gpu_render_server_fd(unsigned int ctx_id, int render_server_fd) {
+    (void)ctx_id; (void)render_server_fd;
+    return 0;
+}
+
+int krun_set_nested_virt(unsigned int ctx_id, _Bool enabled) {
+    (void)ctx_id; (void)enabled;
+    return 0;
+}
+
+int krun_add_vsock_port2(unsigned int ctx_id, unsigned int port, const char *path, _Bool listen) {
+    (void)ctx_id; (void)port; (void)path; (void)listen;
+    return 0;
+}
+
+int krun_disable_implicit_vsock(unsigned int ctx_id) {
+    (void)ctx_id;
+    return 0;
+}
+
+int krun_add_vsock(unsigned int ctx_id, unsigned int tsi_features) {
+    (void)ctx_id; (void)tsi_features;
+    return 0;
+}
+
