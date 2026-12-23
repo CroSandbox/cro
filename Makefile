@@ -1,4 +1,4 @@
-.PHONY: all help build release test bench check clippy fmt sign clean install preflight info submodules libkrun libkrunfw prereqs deps
+.PHONY: all help build release test bench check clippy fmt sign clean install uninstall preflight info submodules libkrun libkrunfw prereqs deps
 
 PREFIX ?= /usr/local/bin
 WORKSPACE_DIR := $(CURDIR)/krun-microvm
@@ -20,6 +20,7 @@ help:
 	@echo "  make fmt         - Check code formatting across workspace"
 	@echo "  make sign        - Apply macOS Hypervisor.framework entitlement to binaries"
 	@echo "  make install     - Install all binaries (cro, microvm, runner, shim, operator)"
+	@echo "  make uninstall   - Remove installed binaries from PREFIX"
 	@echo "  make preflight   - Run system virtualization preflight validation"
 	@echo "  make info        - Display system, hypervisor, and microVM telemetry"
 	@echo "  make clean       - Remove compiled build artifacts"
@@ -66,6 +67,9 @@ sign:
 
 install:
 	$(MAKE) -C $(WORKSPACE_DIR) install PREFIX=$(PREFIX)
+
+uninstall:
+	@./install.sh --uninstall --prefix="$(PREFIX)"
 
 preflight:
 	$(MAKE) -C $(WORKSPACE_DIR) preflight
