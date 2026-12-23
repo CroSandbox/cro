@@ -36,6 +36,8 @@ pub enum KrunError {
     AddVsockPort(i32),
     #[error("Failed to configure virtio-gpu device, error code: {0}")]
     SetGpuOptions(i32),
+    #[error("Failed to set virgl render server fd, error code: {0}")]
+    SetGpuRenderServerFd(i32),
     #[error("Failed to add disk, error code: {0}")]
     AddDisk(i32),
     #[error("Failed to add disk3, error code: {0}")]
@@ -52,6 +54,14 @@ pub enum KrunError {
     AddFsOverlayDir(i32),
     #[error("Failed to set balloon free page reporting mode, error code: {0}")]
     SetFreePageReportingMode(i32),
+    #[error("Failed to set guest reset exit code, error code: {0}")]
+    SetResetExitCode(i32),
+    #[error("Failed to configure nested virtualization, error code: {0}")]
+    SetNestedVirt(i32),
+    #[error("Failed to disable implicit vsock device, error code: {0}")]
+    DisableImplicitVsock(i32),
+    #[error("Failed to add vsock device, error code: {0}")]
+    AddVsock(i32),
     #[error("Failed to get shutdown eventfd, error code: {0}")]
     GetShutdownEventfd(i32),
     #[error("Failed to set SMBIOS OEM strings, error code: {0}")]
@@ -106,6 +116,13 @@ pub mod features {
     pub const KRUN_FEATURE_AWS_NITRO: u64 = 9;
     pub const KRUN_FEATURE_RTC: u64 = 10;
     pub const KRUN_FEATURE_PCI: u64 = 11;
+    pub const KRUN_FEATURE_VIRGL_RESOURCE_MAP2: u64 = 10;
+    pub const KRUN_FEATURE_INIT_BLOB: u64 = 11;
+}
+
+pub mod tsi_features {
+    pub const KRUN_TSI_HIJACK_INET: u32 = 1 << 0;
+    pub const KRUN_TSI_HIJACK_UNIX: u32 = 1 << 1;
 }
 
 pub mod cache_policies {
@@ -211,6 +228,7 @@ pub mod ffi {
         pub fn krun_set_rlimits(ctx_id: u32, rlimits: *const c_char) -> i32;
         pub fn krun_set_gpu_options(ctx_id: u32, virgl_flags: u32) -> i32;
         pub fn krun_set_gpu_options2(ctx_id: u32, virgl_flags: u32, shm_size: u64) -> i32;
+        pub fn krun_set_gpu_render_server_fd(ctx_id: u32, render_server_fd: c_int) -> i32;
         pub fn krun_add_virtiofs(ctx_id: u32, tag: *const c_char, path: *const c_char) -> i32;
         pub fn krun_add_virtiofs2(
             ctx_id: u32,
@@ -235,6 +253,8 @@ pub mod ffi {
             permission_semantics: u32,
         ) -> i32;
         pub fn krun_set_balloon_free_page_reporting_mode(ctx_id: u32, mode: u32) -> i32;
+        pub fn krun_set_reset_exit_code(ctx_id: u32, code: u8) -> i32;
+        pub fn krun_set_nested_virt(ctx_id: u32, enabled: bool) -> i32;
         pub fn krun_fs_add_overlay_file(
             ctx_id: u32,
             fs_tag: *const c_char,
@@ -263,6 +283,14 @@ pub mod ffi {
             flags: u32,
         ) -> i32;
         pub fn krun_add_vsock_port(ctx_id: u32, port: u32, path: *const c_char) -> i32;
+        pub fn krun_add_vsock_port2(
+            ctx_id: u32,
+            port: u32,
+            path: *const c_char,
+            listen: bool,
+        ) -> i32;
+        pub fn krun_disable_implicit_vsock(ctx_id: u32) -> i32;
+        pub fn krun_add_vsock(ctx_id: u32, tsi_features: u32) -> i32;
         pub fn krun_check_nested_virt() -> bool;
         pub fn krun_start_enter(ctx_id: u32) -> i32;
     }
@@ -440,6 +468,17 @@ impl KrunContext {
         Ok(())
     }
 
+    /// Sets the file descriptor of the virgl render server used instead of spawning one.
+    ///
+    /// Available in libkrun >= 1.19.6.
+    pub fn set_gpu_render_server_fd(&mut self, render_server_fd: i32) -> Result<(), KrunError> {
+        let rc = unsafe { ffi::krun_set_gpu_render_server_fd(self.ctx_id, render_server_fd) };
+        if rc != 0 {
+            return Err(KrunError::SetGpuRenderServerFd(rc));
+        }
+        Ok(())
+    }
+
     pub fn set_port_map(&mut self, mappings: &[String]) -> Result<(), KrunError> {
         let mut c_strings = Vec::new();
         for m in mappings {
@@ -524,6 +563,41 @@ impl KrunContext {
         let rc = unsafe { ffi::krun_add_vsock_port(self.ctx_id, port, c_path.as_ptr()) };
         if rc != 0 {
             return Err(KrunError::AddVsockPort(rc));
+        }
+        Ok(())
+    }
+
+    /// Adds a vsock port-path pairing with explicit host-initiated `listen` semantics.
+    pub fn add_vsock_port2<P: AsRef<Path>>(
+        &mut self,
+        port: u32,
+        path: P,
+        listen: bool,
+    ) -> Result<(), KrunError> {
+        let c_path = path_to_cstring(path.as_ref())?;
+        let rc = unsafe { ffi::krun_add_vsock_port2(self.ctx_id, port, c_path.as_ptr(), listen) };
+        if rc != 0 {
+            return Err(KrunError::AddVsockPort(rc));
+        }
+        Ok(())
+    }
+
+    /// Disables the implicit vsock device so a custom one can be configured with [`Self::add_vsock`].
+    pub fn disable_implicit_vsock(&mut self) -> Result<(), KrunError> {
+        let rc = unsafe { ffi::krun_disable_implicit_vsock(self.ctx_id) };
+        if rc != 0 {
+            return Err(KrunError::DisableImplicitVsock(rc));
+        }
+        Ok(())
+    }
+
+    /// Adds a vsock device with the specified [`tsi_features`] bitmask.
+    ///
+    /// Call [`Self::disable_implicit_vsock`] first. Pass `0` to disable TSI hijacking.
+    pub fn add_vsock(&mut self, tsi_features: u32) -> Result<(), KrunError> {
+        let rc = unsafe { ffi::krun_add_vsock(self.ctx_id, tsi_features) };
+        if rc != 0 {
+            return Err(KrunError::AddVsock(rc));
         }
         Ok(())
     }
@@ -820,6 +894,26 @@ impl KrunContext {
         Ok(())
     }
 
+    /// Sets the process exit code when the guest resets instead of powering off.
+    ///
+    /// Available in libkrun >= 1.19.8.
+    pub fn set_reset_exit_code(&mut self, code: u8) -> Result<(), KrunError> {
+        let rc = unsafe { ffi::krun_set_reset_exit_code(self.ctx_id, code) };
+        if rc != 0 {
+            return Err(KrunError::SetResetExitCode(rc));
+        }
+        Ok(())
+    }
+
+    /// Enables or disables nested virtualization for this context.
+    pub fn set_nested_virt(&mut self, enabled: bool) -> Result<(), KrunError> {
+        let rc = unsafe { ffi::krun_set_nested_virt(self.ctx_id, enabled) };
+        if rc != 0 {
+            return Err(KrunError::SetNestedVirt(rc));
+        }
+        Ok(())
+    }
+
     /// Transitions the current process into the microVM supervisor.
     ///
     /// # Safety / Warning
@@ -895,6 +989,11 @@ mod tests {
         assert_eq!(features::KRUN_FEATURE_GPU, 2);
         assert_eq!(features::KRUN_FEATURE_RTC, 10);
         assert_eq!(features::KRUN_FEATURE_PCI, 11);
+        assert_eq!(features::KRUN_FEATURE_VIRGL_RESOURCE_MAP2, 10);
+        assert_eq!(features::KRUN_FEATURE_INIT_BLOB, 11);
+
+        assert_eq!(tsi_features::KRUN_TSI_HIJACK_INET, 1 << 0);
+        assert_eq!(tsi_features::KRUN_TSI_HIJACK_UNIX, 1 << 1);
 
         assert_eq!(cache_policies::KRUN_CACHE_POLICY_NEVER, 0);
         assert_eq!(cache_policies::KRUN_CACHE_POLICY_AUTO, 1);
@@ -932,6 +1031,26 @@ mod tests {
         assert_eq!(
             format!("{}", KrunError::SetFreePageReportingMode(-7)),
             "Failed to set balloon free page reporting mode, error code: -7"
+        );
+        assert_eq!(
+            format!("{}", KrunError::SetResetExitCode(-8)),
+            "Failed to set guest reset exit code, error code: -8"
+        );
+        assert_eq!(
+            format!("{}", KrunError::SetGpuRenderServerFd(-9)),
+            "Failed to set virgl render server fd, error code: -9"
+        );
+        assert_eq!(
+            format!("{}", KrunError::SetNestedVirt(-10)),
+            "Failed to configure nested virtualization, error code: -10"
+        );
+        assert_eq!(
+            format!("{}", KrunError::DisableImplicitVsock(-11)),
+            "Failed to disable implicit vsock device, error code: -11"
+        );
+        assert_eq!(
+            format!("{}", KrunError::AddVsock(-12)),
+            "Failed to add vsock device, error code: -12"
         );
     }
 
