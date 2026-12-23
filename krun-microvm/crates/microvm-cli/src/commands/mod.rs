@@ -53,6 +53,7 @@ pub async fn dispatch(command: Commands) -> Result<()> {
             gpu,
             gpu_shm_size,
             shm_size,
+            capability_policy,
             data_dir,
             cmd,
         } => {
@@ -73,6 +74,7 @@ pub async fn dispatch(command: Commands) -> Result<()> {
                 gpu,
                 gpu_shm_size,
                 shm_size,
+                capability_policy,
                 data_dir,
                 cmd,
             )

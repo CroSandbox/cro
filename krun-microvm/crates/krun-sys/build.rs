@@ -96,6 +96,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=LIBKRUN_DIR");
     println!("cargo:rerun-if-env-changed=FORCE_LIBKRUN_STUB");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
+    println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
+    println!("cargo:rerun-if-env-changed=RUSTFLAGS");
 
     let force_stub = match std::env::var("FORCE_LIBKRUN_STUB").as_deref() {
         Ok("1" | "true") => true,
@@ -139,11 +141,55 @@ fn main() {
     }
 }
 
+fn workspace_cargo_config_has_flag(flag: &str) -> bool {
+    let Some(manifest_dir) = std::env::var_os("CARGO_MANIFEST_DIR") else {
+        return false;
+    };
+    for ancestor in Path::new(&manifest_dir).ancestors() {
+        for rel in [".cargo/config.toml", ".cargo/config"] {
+            let cfg_path = ancestor.join(rel);
+            if cfg_path.exists() {
+                println!("cargo:rerun-if-changed={}", cfg_path.display());
+                if let Ok(contents) = std::fs::read_to_string(&cfg_path) {
+                    if contents
+                        .lines()
+                        .any(|line| !line.trim_start().starts_with('#') && line.contains(flag))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn emit_rpath_if_needed(dir: &str, seen: &mut std::collections::HashSet<String>) {
+    if !seen.insert(dir.to_string()) {
+        return;
+    }
+    let rpath_flag = format!("-Wl,-rpath,{dir}");
+    let encoded = std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
+    let plain = std::env::var("RUSTFLAGS").unwrap_or_default();
+    if encoded.split('\x1f').any(|f| f == rpath_flag)
+        || plain.split_whitespace().any(|f| f == rpath_flag)
+        || workspace_cargo_config_has_flag(&rpath_flag)
+    {
+        return;
+    }
+    println!("cargo:rustc-link-arg={rpath_flag}");
+}
+
 fn add_search_paths(custom_dir: Option<&Path>) {
+    let mut seen_search = std::collections::HashSet::new();
+    let mut seen_rpath = std::collections::HashSet::new();
+
     if let Some(dir) = custom_dir {
         let dir_str = dir.display().to_string();
-        println!("cargo:rustc-link-search=native={dir_str}");
-        println!("cargo:rustc-link-arg=-Wl,-rpath,{dir_str}");
+        if seen_search.insert(dir_str.clone()) {
+            println!("cargo:rustc-link-search=native={dir_str}");
+        }
+        emit_rpath_if_needed(&dir_str, &mut seen_rpath);
         if dir_str == "/opt/homebrew/lib" || dir_str == "/usr/local/lib" {
             return;
         }
@@ -151,10 +197,12 @@ fn add_search_paths(custom_dir: Option<&Path>) {
 
     #[cfg(target_os = "macos")]
     {
-        println!("cargo:rustc-link-search=native=/opt/homebrew/lib");
-        println!("cargo:rustc-link-search=native=/usr/local/lib");
-        println!("cargo:rustc-link-arg=-Wl,-rpath,/opt/homebrew/lib");
-        println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/local/lib");
+        for p in ["/opt/homebrew/lib", "/usr/local/lib"] {
+            if seen_search.insert(p.to_string()) {
+                println!("cargo:rustc-link-search=native={p}");
+            }
+            emit_rpath_if_needed(p, &mut seen_rpath);
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -168,18 +216,23 @@ fn add_search_paths(custom_dir: Option<&Path>) {
         ];
         for p in &linux_paths {
             if Path::new(p).exists() {
-                println!("cargo:rustc-link-search=native={p}");
-                println!("cargo:rustc-link-arg=-Wl,-rpath,{p}");
+                if seen_search.insert((*p).to_string()) {
+                    println!("cargo:rustc-link-search=native={p}");
+                }
+                emit_rpath_if_needed(p, &mut seen_rpath);
             }
         }
     }
 }
 
 fn add_standard_rpaths() {
+    let mut seen_rpath = std::collections::HashSet::new();
+
     #[cfg(target_os = "macos")]
     {
-        println!("cargo:rustc-link-arg=-Wl,-rpath,/opt/homebrew/lib");
-        println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/local/lib");
+        for p in ["/opt/homebrew/lib", "/usr/local/lib"] {
+            emit_rpath_if_needed(p, &mut seen_rpath);
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -193,7 +246,7 @@ fn add_standard_rpaths() {
         ];
         for p in &linux_paths {
             if Path::new(p).exists() {
-                println!("cargo:rustc-link-arg=-Wl,-rpath,{p}");
+                emit_rpath_if_needed(p, &mut seen_rpath);
             }
         }
     }

@@ -150,9 +150,12 @@ impl CapabilityPolicy {
 
     /// Authorizes a filesystem access against this capability policy.
     pub fn authorize_fs(&self, path: &Path, mode: FsAccessMode) -> Result<()> {
+        let norm_path = crate::security::lexical_normalize(path);
+
         // 1. Strict denied path check
         for denied in &self.fs_denied_paths {
-            if path.starts_with(denied) {
+            let norm_denied = crate::security::lexical_normalize(denied);
+            if norm_path.starts_with(&norm_denied) {
                 bail!(
                     "Capability violation: access to path '{}' is forbidden by capability policy",
                     path.display()
@@ -163,10 +166,10 @@ impl CapabilityPolicy {
         match mode {
             FsAccessMode::Write => {
                 if !self.fs_write_paths.is_empty() {
-                    let matched = self
-                        .fs_write_paths
-                        .iter()
-                        .any(|allowed| path.starts_with(allowed));
+                    let matched = self.fs_write_paths.iter().any(|allowed| {
+                        let norm_allowed = crate::security::lexical_normalize(allowed);
+                        norm_path.starts_with(&norm_allowed)
+                    });
                     if !matched {
                         bail!(
                             "Capability violation: write access to '{}' is not permitted (allowed write paths: {:?})",
@@ -178,10 +181,10 @@ impl CapabilityPolicy {
             }
             FsAccessMode::Read => {
                 if !self.fs_read_paths.is_empty() {
-                    let matched = self
-                        .fs_read_paths
-                        .iter()
-                        .any(|allowed| path.starts_with(allowed));
+                    let matched = self.fs_read_paths.iter().any(|allowed| {
+                        let norm_allowed = crate::security::lexical_normalize(allowed);
+                        norm_path.starts_with(&norm_allowed)
+                    });
                     if !matched {
                         bail!(
                             "Capability violation: read access to '{}' is not permitted (allowed read paths: {:?})",
@@ -215,6 +218,43 @@ impl CapabilityPolicy {
                     "Capability violation: execution of binary '{}' is forbidden by capability policy",
                     binary_name
                 );
+            }
+        }
+
+        // Also inspect inline shell scripts (`sh -c "..."`, `bash -lc "..."`) for denied binaries
+        if matches!(
+            binary_name.to_ascii_lowercase().as_str(),
+            "sh" | "bash" | "dash" | "ash" | "zsh" | "ksh"
+        ) && cmd.len() >= 3
+            && cmd[1].starts_with('-')
+            && cmd[1].contains('c')
+        {
+            let script = &cmd[2];
+            for segment in script.split([';', '&', '|', '\n', '\r', '`', '(', ')']) {
+                for tok in segment.split_whitespace() {
+                    let clean = tok.trim_matches(|c| c == '\'' || c == '"');
+                    if clean.is_empty()
+                        || clean == "exec"
+                        || clean == "command"
+                        || clean == "env"
+                        || (clean.contains('=') && !clean.starts_with('='))
+                    {
+                        continue;
+                    }
+                    let inner_name = Path::new(clean)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(clean);
+                    for denied in &self.denied_executables {
+                        if inner_name.eq_ignore_ascii_case(denied) || clean == denied {
+                            bail!(
+                                "Capability violation: execution of binary '{}' inside shell script is forbidden by capability policy",
+                                inner_name
+                            );
+                        }
+                    }
+                    break;
+                }
             }
         }
 
@@ -323,6 +363,19 @@ mod tests {
         let denied = policy.authorize_exec(&["curl".to_string(), "https://evil.com".to_string()]);
         assert!(denied.is_err());
         assert!(denied.unwrap_err().to_string().contains("is forbidden"));
+
+        // Denied binary invoked inside a shell `-c` wrapper must still be rejected
+        let wrapped_denied = CapabilityPolicy::unrestricted()
+            .deny_exec("gdb")
+            .authorize_exec(&[
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "gdb --version".to_string(),
+            ]);
+        assert!(
+            wrapped_denied.is_err(),
+            "denied executable inside `/bin/sh -c` wrapper must be blocked"
+        );
     }
 
     #[test]

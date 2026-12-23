@@ -50,6 +50,7 @@ pub async fn handle_run(run: RunArgs) -> Result<()> {
         default_deny,
         secrets,
         max_tokens,
+        capability_policy,
         kernel,
         kernel_format,
         initrd,
@@ -143,6 +144,23 @@ pub async fn handle_run(run: RunArgs) -> Result<()> {
 
     if default_deny {
         builder = builder.default_deny(true);
+    }
+
+    if let Some(cap_path) = capability_policy {
+        let cap_data = std::fs::read_to_string(&cap_path).with_context(|| {
+            format!(
+                "Failed to read capability policy file '{}'",
+                cap_path.display()
+            )
+        })?;
+        let policy: microvm_core::CapabilityPolicy =
+            serde_json::from_str(&cap_data).with_context(|| {
+                format!(
+                    "Invalid JSON in capability policy file '{}'",
+                    cap_path.display()
+                )
+            })?;
+        builder = builder.capability_policy(policy);
     }
 
     for s in secrets {

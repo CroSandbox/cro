@@ -437,7 +437,7 @@ Decompiled PDF content 100% matches visible rendering.`,
         item.innerHTML = `
           <div class="threat-item-top">
             <span class="threat-item-title">${escapeHtml(t.title)}</span>
-            <span class="threat-severity-tag ${t.severity === 'Critical' ? 'tag-critical' : 'tag-warning'}">${t.severity}</span>
+            <span class="threat-severity-tag ${t.severity === 'Critical' ? 'tag-critical' : 'tag-warning'}">${escapeHtml(t.severity)}</span>
           </div>
           <p class="threat-item-body">${escapeHtml(t.desc)}</p>
           <div class="threat-payload-snippet">${escapeHtml(t.payload)}</div>
@@ -475,12 +475,13 @@ Decompiled PDF content 100% matches visible rendering.`,
   }
 
   function escapeHtml(str) {
-    return str.replace(/[&<>"']/g, m => ({
+    if (str === null || str === undefined) return '';
+    return String(str).replace(/[&<>"']/g, m => ({
       '&': '&amp;',
       '<': '&lt;',
       '>': '&gt;',
       '"': '&quot;',
-      "'": '&#039;'
+      "'": '&#39;'
     })[m]);
   }
 
@@ -837,25 +838,26 @@ Decompiled PDF content 100% matches visible rendering.`,
       `;
     } else {
       approvalCardsList.innerHTML = pendingApprovals.map(appr => {
-        const methodClass = 'method-' + appr.method.toLowerCase();
+        const safeMethod = String(appr.method || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+        const methodClass = 'method-' + safeMethod;
         return `
-          <div class="approval-card" id="card-${appr.id}">
+          <div class="approval-card" id="card-${escapeHtml(appr.id)}">
             <div class="approval-card-header">
               <div class="approval-meta-left">
-                <span class="method-badge ${methodClass}">${appr.method}</span>
-                <span class="approval-endpoint">https://${appr.host}${appr.path}</span>
-                <span class="approval-vm-badge">${appr.microvm}</span>
+                <span class="method-badge ${methodClass}">${escapeHtml(appr.method)}</span>
+                <span class="approval-endpoint">https://${escapeHtml(appr.host)}${escapeHtml(appr.path)}</span>
+                <span class="approval-vm-badge">${escapeHtml(appr.microvm)}</span>
               </div>
               <div class="approval-timer">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-                <span>${appr.time}</span>
+                <span>${escapeHtml(appr.time)}</span>
               </div>
             </div>
 
             <div class="approval-summary-box">
               <div class="approval-summary-title">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="7.86 2 16.14 2 22 7.86 22 16.14 16.14 22 7.86 22 2 16.14 2 7.86 7.86 2"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-                <span>Interception Summary: ${appr.summary}</span>
+                <span>Interception Summary: ${escapeHtml(appr.summary)}</span>
               </div>
               <div class="approval-summary-desc">
                 Payload: <code style="font-family: var(--font-mono); font-size: 0.8rem; background: rgba(0,0,0,0.4); padding: 2px 6px; border-radius: 4px;">${escapeHtml(appr.bodyPreview)}</code>
@@ -867,11 +869,11 @@ Decompiled PDF content 100% matches visible rendering.`,
             </div>
 
             <div class="approval-actions">
-              <button class="btn-deny" onclick="window.denyApproval('${appr.id}')">
+              <button type="button" class="btn-deny" data-approval-action="deny" data-approval-id="${escapeHtml(appr.id)}">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
                 Deny Request (HTTP 403)
               </button>
-              <button class="btn-approve" onclick="window.approveApproval('${appr.id}')">
+              <button type="button" class="btn-approve" data-approval-action="approve" data-approval-id="${escapeHtml(appr.id)}">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg>
                 Approve &amp; Resume Wire
               </button>
@@ -886,26 +888,42 @@ Decompiled PDF content 100% matches visible rendering.`,
 
   function renderHistory() {
     if (!approvalHistoryTbody) return;
-    approvalHistoryTbody.innerHTML = approvalHistory.map(item => `
+    approvalHistoryTbody.innerHTML = approvalHistory.map(item => {
+      const safeMethod = String(item.method || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+      const isApproved = item.verdict === 'APPROVED';
+      const verdictClass = isApproved ? 'approved' : 'denied';
+      const verdictLabel = isApproved ? '✓ APPROVED' : '✗ DENIED';
+      return `
       <tr>
-        <td><code>${item.id}</code></td>
-        <td>${item.time}</td>
-        <td><code>${item.microvm}</code></td>
-        <td><span class="method-badge method-${item.method.toLowerCase()}">${item.method}</span></td>
-        <td><code>${item.host}${item.path}</code></td>
-        <td>${item.summary}</td>
+        <td><code>${escapeHtml(item.id)}</code></td>
+        <td>${escapeHtml(item.time)}</td>
+        <td><code>${escapeHtml(item.microvm)}</code></td>
+        <td><span class="method-badge method-${safeMethod}">${escapeHtml(item.method)}</span></td>
+        <td><code>${escapeHtml(item.host)}${escapeHtml(item.path)}</code></td>
+        <td>${escapeHtml(item.summary)}</td>
         <td>
-          <span class="verdict-tag ${item.verdict.toLowerCase()}">
-            ${item.verdict === 'APPROVED' ? '✓ APPROVED' : '✗ DENIED'}
+          <span class="verdict-tag ${verdictClass}">
+            ${verdictLabel}
           </span>
         </td>
       </tr>
-    `).join('');
+    `;
+    }).join('');
   }
 
-  function escapeHtml(str) {
-    if (!str) return '';
-    return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  if (approvalCardsList) {
+    approvalCardsList.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-approval-action]');
+      if (!btn) return;
+      const id = btn.dataset.approvalId;
+      const action = btn.dataset.approvalAction;
+      if (!id) return;
+      if (action === 'approve') {
+        window.approveApproval(id);
+      } else if (action === 'deny') {
+        window.denyApproval(id);
+      }
+    });
   }
 
   window.approveApproval = function(id) {

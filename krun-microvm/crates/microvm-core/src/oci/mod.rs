@@ -1,4 +1,5 @@
 pub mod artifact;
+pub mod auth;
 pub(crate) mod cache;
 pub mod client;
 pub mod daemon;

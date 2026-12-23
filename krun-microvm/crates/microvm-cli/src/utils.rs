@@ -15,7 +15,8 @@ pub fn truncate_str(s: &str, max: usize) -> String {
     if s.len() <= max {
         s.to_string()
     } else {
-        format!("{}...", &s[..max.saturating_sub(3)])
+        let prefix = microvm_core::security::truncate_utf8(s, max.saturating_sub(3));
+        format!("{}...", prefix)
     }
 }
 

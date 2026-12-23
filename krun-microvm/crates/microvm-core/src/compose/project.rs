@@ -250,14 +250,20 @@ impl ComposeProject {
             builder = builder.shm_size(shm);
         }
 
-        // Secrets
+        // Secrets (resolved via VaultResolver)
         for s in &svc.secrets {
-            let (k, v) = if let Some((k, v)) = s.split_once('=') {
-                (k.to_string(), v.to_string())
-            } else if let Ok(val) = std::env::var(s) {
-                (s.clone(), val)
+            let (k, v) = if let Some((k, raw_v)) = s.split_once('=') {
+                let resolved = crate::secrets::VaultResolver::resolve(raw_v)?;
+                (k.trim().to_string(), resolved)
             } else {
-                (s.clone(), String::new())
+                let env_val = std::env::var(s).with_context(|| {
+                    format!(
+                        "Compose service '{}' secret '{}' is neither KEY=VALUE nor set in host environment",
+                        service_name, s
+                    )
+                })?;
+                let resolved = crate::secrets::VaultResolver::resolve(&env_val)?;
+                (s.clone(), resolved)
             };
             builder = builder.secret(k, v);
         }
@@ -273,7 +279,11 @@ impl ComposeProject {
                 "none" => builder = builder.network_mode(crate::net::NetworkMode::None),
                 "gvproxy" => builder = builder.network_mode(crate::net::NetworkMode::Gvproxy),
                 "tsi" => builder = builder.network_mode(crate::net::NetworkMode::Tsi),
-                _ => {}
+                other => bail!(
+                    "Invalid network_mode '{}' for Compose service '{}' (expected: none, gvproxy, or tsi)",
+                    other,
+                    service_name
+                ),
             }
         }
 
@@ -301,22 +311,37 @@ impl ComposeProject {
 
     fn parse_volume_mount(&self, vol_str: &str) -> Result<(PathBuf, String, bool)> {
         let parts: Vec<&str> = vol_str.split(':').collect();
-        if parts.is_empty() {
-            bail!("Empty volume string");
+        if parts.is_empty() || parts[0].trim().is_empty() {
+            bail!("Empty or invalid volume mount string '{}'", vol_str);
         }
 
-        let host_src = parts[0];
-        let tag = if parts.len() > 1 {
+        let host_src = parts[0].trim();
+        let raw_tag = if parts.len() > 1 {
             parts[1].trim_start_matches('/').replace('/', "_")
         } else {
             "vol".to_string()
         };
+        let tag = if raw_tag.is_empty() {
+            "vol".to_string()
+        } else {
+            raw_tag
+        };
+        crate::security::validate_identifier(&tag, 64)
+            .with_context(|| format!("Invalid guest volume tag '{}' in '{}'", tag, vol_str))?;
+
         let ro = parts.get(2).is_some_and(|&s| s == "ro");
 
-        let host_path = if host_src.starts_with('.') || !host_src.starts_with('/') {
-            self.base_dir.join(host_src)
+        let host_path = if host_src.starts_with('/') {
+            crate::security::lexical_normalize(Path::new(host_src))
         } else {
-            PathBuf::from(host_src)
+            crate::security::ensure_lexical_contained(&self.base_dir, Path::new(host_src))
+                .with_context(|| {
+                    format!(
+                        "Compose relative volume host path '{}' escapes project directory '{}'",
+                        host_src,
+                        self.base_dir.display()
+                    )
+                })?
         };
 
         if !host_path.exists() {
@@ -326,7 +351,7 @@ impl ComposeProject {
         Ok((host_path, tag, ro))
     }
 
-    /// Path to project state file.
+    /// Legacy path to project state file (kept for backward migration only).
     pub fn state_file_path(&self) -> PathBuf {
         self.data_dir
             .join("compose")
@@ -334,33 +359,43 @@ impl ComposeProject {
             .join("project_state.json")
     }
 
-    /// Loads persisted project state from cache directory.
+    /// Loads persisted project state canonically from `redb` (migrating legacy JSON if present).
     pub fn load_state(&self) -> Result<Option<ComposeProjectState>> {
-        let p = self.state_file_path();
-        if !p.exists() {
-            return Ok(None);
+        crate::security::validate_identifier(&self.name, 64)?;
+        let store = crate::state::StateManager::store(&self.data_dir)?;
+        if let Some(state) = store.get_compose_project(&self.name)? {
+            return Ok(Some(state));
         }
-        let data = std::fs::read_to_string(&p)?;
-        let state: ComposeProjectState = serde_json::from_str(&data)?;
-        Ok(Some(state))
+        let legacy = self.state_file_path();
+        if legacy.exists() {
+            let data = std::fs::read_to_string(&legacy)?;
+            let state: ComposeProjectState = serde_json::from_str(&data)?;
+            store.save_compose_project(&self.name, &state)?;
+            let _ = std::fs::remove_file(&legacy);
+            return Ok(Some(state));
+        }
+        Ok(None)
     }
 
-    /// Saves project state to cache directory.
+    /// Saves project state canonically to `redb` and cleans up any legacy JSON file.
     pub fn save_state(&self, state: &ComposeProjectState) -> Result<()> {
-        let p = self.state_file_path();
-        if let Some(parent) = p.parent() {
-            std::fs::create_dir_all(parent)?;
+        crate::security::validate_identifier(&self.name, 64)?;
+        let store = crate::state::StateManager::store(&self.data_dir)?;
+        store.save_compose_project(&self.name, state)?;
+        let legacy = self.state_file_path();
+        if legacy.exists() {
+            let _ = std::fs::remove_file(&legacy);
         }
-        let json = serde_json::to_string_pretty(state)?;
-        std::fs::write(&p, json)?;
         Ok(())
     }
 
-    /// Deletes project state file from disk.
+    /// Deletes project state from `redb` and removes any legacy JSON file.
     pub fn remove_state(&self) -> Result<()> {
-        let p = self.state_file_path();
-        if p.exists() {
-            let _ = std::fs::remove_file(&p);
+        let store = crate::state::StateManager::store(&self.data_dir)?;
+        let _ = store.delete_compose_project(&self.name)?;
+        let legacy = self.state_file_path();
+        if legacy.exists() {
+            let _ = std::fs::remove_file(&legacy);
         }
         Ok(())
     }

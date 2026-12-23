@@ -55,16 +55,37 @@ impl CredentialInjectionRule {
 #[derive(Debug, Clone, Default)]
 pub struct HeaderInjectionEngine {
     rules: Vec<CredentialInjectionRule>,
+    rule_secret_keys: Vec<Option<String>>,
 }
 
 impl HeaderInjectionEngine {
     pub fn new() -> Self {
-        Self { rules: Vec::new() }
+        Self::default()
     }
 
     pub fn add_rule(&mut self, rule: CredentialInjectionRule) -> &mut Self {
         self.rules.push(rule);
+        self.rule_secret_keys.push(None);
         self
+    }
+
+    /// Adds a credential injection rule linked to a logical secret key for `ScopeAuthorizer` checks.
+    pub fn add_scoped_rule(
+        &mut self,
+        rule: CredentialInjectionRule,
+        secret_key: impl Into<String>,
+    ) -> &mut Self {
+        self.rules.push(rule);
+        self.rule_secret_keys.push(Some(secret_key.into()));
+        self
+    }
+
+    pub fn has_rules(&self) -> bool {
+        !self.rules.is_empty()
+    }
+
+    pub fn has_secret_rules(&self) -> bool {
+        self.rule_secret_keys.iter().any(Option::is_some)
     }
 
     /// Automatically provisions standard AI and developer provider injection rules
@@ -77,14 +98,17 @@ impl HeaderInjectionEngine {
         for (key, val) in secrets {
             match key.to_uppercase().as_str() {
                 "ANTHROPIC_API_KEY" => {
-                    self.add_rule(CredentialInjectionRule {
-                        host_pattern: "api.anthropic.com".to_string(),
-                        path_prefix: None,
-                        action: InjectionAction::SetApiKey {
-                            header_name: "x-api-key".to_string(),
-                            key: val.clone(),
+                    self.add_scoped_rule(
+                        CredentialInjectionRule {
+                            host_pattern: "api.anthropic.com".to_string(),
+                            path_prefix: None,
+                            action: InjectionAction::SetApiKey {
+                                header_name: "x-api-key".to_string(),
+                                key: val.clone(),
+                            },
                         },
-                    });
+                        key.clone(),
+                    );
                     self.add_rule(CredentialInjectionRule {
                         host_pattern: "api.anthropic.com".to_string(),
                         path_prefix: None,
@@ -95,28 +119,37 @@ impl HeaderInjectionEngine {
                     });
                 }
                 "OPENAI_API_KEY" => {
-                    self.add_rule(CredentialInjectionRule {
-                        host_pattern: "api.openai.com".to_string(),
-                        path_prefix: None,
-                        action: InjectionAction::SetBearerToken(val.clone()),
-                    });
+                    self.add_scoped_rule(
+                        CredentialInjectionRule {
+                            host_pattern: "api.openai.com".to_string(),
+                            path_prefix: None,
+                            action: InjectionAction::SetBearerToken(val.clone()),
+                        },
+                        key.clone(),
+                    );
                 }
                 "GEMINI_API_KEY" => {
-                    self.add_rule(CredentialInjectionRule {
-                        host_pattern: "generativelanguage.googleapis.com".to_string(),
-                        path_prefix: None,
-                        action: InjectionAction::SetApiKey {
-                            header_name: "x-goog-api-key".to_string(),
-                            key: val.clone(),
+                    self.add_scoped_rule(
+                        CredentialInjectionRule {
+                            host_pattern: "generativelanguage.googleapis.com".to_string(),
+                            path_prefix: None,
+                            action: InjectionAction::SetApiKey {
+                                header_name: "x-goog-api-key".to_string(),
+                                key: val.clone(),
+                            },
                         },
-                    });
+                        key.clone(),
+                    );
                 }
                 "GITHUB_TOKEN" | "GH_TOKEN" => {
-                    self.add_rule(CredentialInjectionRule {
-                        host_pattern: "api.github.com".to_string(),
-                        path_prefix: None,
-                        action: InjectionAction::SetBearerToken(val.clone()),
-                    });
+                    self.add_scoped_rule(
+                        CredentialInjectionRule {
+                            host_pattern: "api.github.com".to_string(),
+                            path_prefix: None,
+                            action: InjectionAction::SetBearerToken(val.clone()),
+                        },
+                        key.clone(),
+                    );
                     self.add_rule(CredentialInjectionRule {
                         host_pattern: "api.github.com".to_string(),
                         path_prefix: None,
@@ -127,32 +160,44 @@ impl HeaderInjectionEngine {
                     });
                 }
                 "GROQ_API_KEY" => {
-                    self.add_rule(CredentialInjectionRule {
-                        host_pattern: "api.groq.com".to_string(),
-                        path_prefix: None,
-                        action: InjectionAction::SetBearerToken(val.clone()),
-                    });
+                    self.add_scoped_rule(
+                        CredentialInjectionRule {
+                            host_pattern: "api.groq.com".to_string(),
+                            path_prefix: None,
+                            action: InjectionAction::SetBearerToken(val.clone()),
+                        },
+                        key.clone(),
+                    );
                 }
                 "DEEPSEEK_API_KEY" => {
-                    self.add_rule(CredentialInjectionRule {
-                        host_pattern: "api.deepseek.com".to_string(),
-                        path_prefix: None,
-                        action: InjectionAction::SetBearerToken(val.clone()),
-                    });
+                    self.add_scoped_rule(
+                        CredentialInjectionRule {
+                            host_pattern: "api.deepseek.com".to_string(),
+                            path_prefix: None,
+                            action: InjectionAction::SetBearerToken(val.clone()),
+                        },
+                        key.clone(),
+                    );
                 }
                 "MISTRAL_API_KEY" => {
-                    self.add_rule(CredentialInjectionRule {
-                        host_pattern: "api.mistral.ai".to_string(),
-                        path_prefix: None,
-                        action: InjectionAction::SetBearerToken(val.clone()),
-                    });
+                    self.add_scoped_rule(
+                        CredentialInjectionRule {
+                            host_pattern: "api.mistral.ai".to_string(),
+                            path_prefix: None,
+                            action: InjectionAction::SetBearerToken(val.clone()),
+                        },
+                        key.clone(),
+                    );
                 }
                 "OPENROUTER_API_KEY" => {
-                    self.add_rule(CredentialInjectionRule {
-                        host_pattern: "openrouter.ai".to_string(),
-                        path_prefix: None,
-                        action: InjectionAction::SetBearerToken(val.clone()),
-                    });
+                    self.add_scoped_rule(
+                        CredentialInjectionRule {
+                            host_pattern: "openrouter.ai".to_string(),
+                            path_prefix: None,
+                            action: InjectionAction::SetBearerToken(val.clone()),
+                        },
+                        key.clone(),
+                    );
                 }
                 _ => {}
             }
@@ -166,6 +211,27 @@ impl HeaderInjectionEngine {
             .filter(|rule| rule.matches(host, path))
             .map(|rule| rule.action.clone())
             .collect()
+    }
+
+    /// Finds matching injection actions after checking `ScopeAuthorizer` for any scoped rules.
+    pub fn find_authorized_injections(
+        &self,
+        host: &str,
+        path: &str,
+        method: &str,
+        scopes: &crate::secrets::ScopeAuthorizer,
+    ) -> anyhow::Result<Vec<InjectionAction>> {
+        let mut actions = Vec::new();
+        for (idx, rule) in self.rules.iter().enumerate() {
+            if !rule.matches(host, path) {
+                continue;
+            }
+            if let Some(Some(secret_key)) = self.rule_secret_keys.get(idx) {
+                scopes.authorize(secret_key, method, host, path)?;
+            }
+            actions.push(rule.action.clone());
+        }
+        Ok(actions)
     }
 }
 

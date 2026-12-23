@@ -411,8 +411,14 @@ pub struct RunnerConfig {
     pub sandbox: bool,
     #[serde(default)]
     pub allow_hosts: Vec<String>,
-    #[serde(default)]
+    /// Legacy secret pairs kept readable only for backward deserialization; never serialized.
+    #[serde(default, skip_serializing)]
     pub secrets: Vec<(String, String)>,
+    /// Secret key identifiers active in host proxy (never stores secret values).
+    #[serde(default)]
+    pub secret_keys: Vec<String>,
+    #[serde(default)]
+    pub capability_policy: Option<crate::capability::CapabilityPolicy>,
     #[serde(default)]
     pub max_tokens: Option<u64>,
     #[serde(default)]

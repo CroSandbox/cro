@@ -4,6 +4,7 @@ use microvm_core::types::RunnerConfig;
 use std::process::ExitCode;
 
 mod sandbox;
+mod seccomp;
 mod supervisor;
 mod watchdog;
 
@@ -499,13 +500,19 @@ fn validate_build_step(
     if cfg.num_vcpus != 1
         || cfg.detach
         || !cfg.sandbox
+        || cfg.gvproxy
         || cfg.boot_payload.is_some()
+        || cfg.net_sock_path.is_some()
+        || cfg.netns.is_some()
+        || cfg.console_log_path.is_some()
+        || cfg.supervisor_sock_path.is_some()
         || !cfg.virtiofs_mounts.is_empty()
         || !cfg.disks.is_empty()
         || !cfg.vsock_ports.is_empty()
         || !cfg.port_forwards.is_empty()
+        || !cfg.fs_overlays.is_empty()
     {
-        bail!("Build VM configuration cannot expose host mounts/devices or detach");
+        bail!("Build VM configuration cannot expose host mounts/devices/networking or detach");
     }
     Ok(())
 }
@@ -569,5 +576,109 @@ mod build_tests {
             .virtiofs_mounts
             .push(microvm_core::types::VirtioFsMount::new("host", "/", false));
         assert!(validate_build_step(&config, &command).is_err());
+
+        let mut net_cfg = config.clone();
+        net_cfg.virtiofs_mounts.clear();
+        net_cfg.gvproxy = true;
+        assert!(validate_build_step(&net_cfg, &command).is_err());
+
+        let mut sock_cfg = config;
+        sock_cfg.virtiofs_mounts.clear();
+        sock_cfg.net_sock_path = Some("/tmp/net.sock".into());
+        assert!(validate_build_step(&sock_cfg, &command).is_err());
+    }
+}
+
+#[cfg(test)]
+mod sandbox_tests {
+    use super::*;
+    use microvm_core::capability::CapabilityPolicy;
+
+    #[test]
+    fn test_sandbox_rejects_network_enabled_when_capability_policy_denies() {
+        let base = std::env::temp_dir().join(format!("cro_cap_net_test_{}", std::process::id()));
+        let rootfs = base.join("rootfs");
+        std::fs::create_dir_all(&rootfs).unwrap();
+
+        let mut cap = CapabilityPolicy::hardened_agent_sandbox();
+        cap.allow_network = false;
+
+        let mut cfg: RunnerConfig = serde_json::from_value(serde_json::json!({
+            "root_path": rootfs,
+            "num_vcpus": 1,
+            "ram_mib": 256,
+            "sandbox": true,
+            "no_network": false,
+        }))
+        .unwrap();
+        cfg.capability_policy = Some(cap);
+
+        let res = sandbox::apply_sandbox(&cfg);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(
+            res.is_err(),
+            "apply_sandbox must fail closed when CapabilityPolicy denies network but no_network=false"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_macos_seatbelt_denies_unauthorized_host_path_and_sets_rlimit_core() {
+        let base = std::env::temp_dir().join(format!("cro_sb_fork_test_{}", std::process::id()));
+        let rootfs = base.join("rootfs");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(&rootfs).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_secret = outside_dir.join("host_secret.txt");
+        std::fs::write(&outside_secret, b"TOP_SECRET_CREDENTIAL").unwrap();
+
+        let cfg: RunnerConfig = serde_json::from_value(serde_json::json!({
+            "root_path": rootfs,
+            "num_vcpus": 1,
+            "ram_mib": 256,
+            "sandbox": true,
+            "no_network": true,
+        }))
+        .unwrap();
+
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            if sandbox::apply_sandbox(&cfg).is_err() {
+                unsafe { libc::_exit(1) };
+            }
+            let mut rl = libc::rlimit {
+                rlim_cur: 1,
+                rlim_max: 1,
+            };
+            if unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut rl) } != 0 || rl.rlim_cur != 0 {
+                unsafe { libc::_exit(2) };
+            }
+            if std::fs::read(&outside_secret).is_ok() {
+                unsafe { libc::_exit(3) };
+            }
+            if std::fs::write(cfg.root_path.join("inside_ok.txt"), b"ok").is_err() {
+                unsafe { libc::_exit(4) };
+            }
+            if !krun_sys::USING_TEST_STUB && KrunContext::create().is_err() {
+                unsafe { libc::_exit(5) };
+            }
+            unsafe { libc::_exit(0) };
+        }
+
+        let mut status: libc::c_int = 0;
+        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(waited, pid);
+        assert!(
+            libc::WIFEXITED(status),
+            "child did not exit normally: status={status}"
+        );
+        assert_eq!(
+            libc::WEXITSTATUS(status),
+            0,
+            "child exited with code {} (1=apply_sandbox err, 2=rlimit, 3=outside secret leaked, 4=rootfs write blocked, 5=KrunContext failed)",
+            libc::WEXITSTATUS(status)
+        );
     }
 }

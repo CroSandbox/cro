@@ -8,6 +8,39 @@ use crate::utils::{default_data_dir, truncate_str};
 use anyhow::{bail, Context, Result};
 use microvm_core::StateManager;
 
+/// Validates a host/IP probe destination strictly against shell and flag injection.
+pub fn validate_probe_target(target: &str) -> Result<()> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        bail!("Invalid network probe target '{}'", target);
+    }
+    if trimmed.starts_with('-') || trimmed.starts_with('.') {
+        bail!(
+            "Network probe target '{}' cannot start with '-' or '.'",
+            target
+        );
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+    {
+        bail!(
+            "Network probe target '{}' contains unsafe characters",
+            target
+        );
+    }
+    Ok(())
+}
+
+/// Builds an egress policy where an empty CLI `--allow` list strictly means default-deny.
+pub(crate) fn build_cli_egress_policy(allow_hosts: Vec<String>) -> microvm_core::EgressPolicy {
+    if allow_hosts.is_empty() {
+        microvm_core::EgressPolicy::default_deny()
+    } else {
+        microvm_core::EgressPolicy::new(allow_hosts)
+    }
+}
+
 pub async fn handle_network_command(cmd: NetworkCommands) -> Result<()> {
     match cmd {
         NetworkCommands::Ls { json, data_dir } => {
@@ -231,6 +264,7 @@ pub async fn handle_network_command(cmd: NetworkCommands) -> Result<()> {
             target,
             data_dir,
         } => {
+            validate_probe_target(&target)?;
             let base = data_dir.unwrap_or_else(default_data_dir);
             let vm = match StateManager::find(&base, &id)? {
                 Some(v) => v,
@@ -250,12 +284,17 @@ pub async fn handle_network_command(cmd: NetworkCommands) -> Result<()> {
             );
             println!("   Target Destination: {}", target);
 
-            let test_cmd = format!(
-                "echo '[DNS Test]' && (getent hosts {target} 2>&1 || nslookup {target} 2>&1 || echo 'DNS resolution not available') && echo '[Ping/TCP Probe]' && (ping -c 2 -W 2 {target} 2>&1 || nc -z -w 2 {target} 80 2>&1 || curl -I -s --connect-timeout 2 {target} 2>&1 || echo 'Target unreachable or filtered')"
-            );
+            let test_cmd = concat!(
+                "echo '[DNS Test]' && ",
+                "(getent hosts \"$CRO_NET_TARGET\" 2>&1 || nslookup \"$CRO_NET_TARGET\" 2>&1 || echo 'DNS resolution not available') && ",
+                "echo '[Ping/TCP Probe]' && ",
+                "(ping -c 2 -W 2 -- \"$CRO_NET_TARGET\" 2>&1 || nc -z -w 2 -- \"$CRO_NET_TARGET\" 80 2>&1 || curl -I -s --connect-timeout 2 -- \"http://$CRO_NET_TARGET\" 2>&1 || echo 'Target unreachable or filtered')"
+            )
+            .to_string();
 
             let req =
-                microvm_core::ExecRequest::new(vec!["sh".to_string(), "-c".to_string(), test_cmd]);
+                microvm_core::ExecRequest::new(vec!["sh".to_string(), "-c".to_string(), test_cmd])
+                    .with_env(vec![format!("CRO_NET_TARGET={target}")]);
             let resp = StateManager::exec(&base, &id, &req).await?;
 
             if !resp.stdout.is_empty() {
@@ -290,7 +329,7 @@ pub async fn handle_network_command(cmd: NetworkCommands) -> Result<()> {
                 );
                 if allow_hosts.is_empty() {
                     println!(
-                        "   Policy: Default-deny (all external egress blocked except loopback)"
+                        "   Policy: Default-deny (all external and private/loopback egress blocked)"
                     );
                 } else {
                     println!("   Allowed destinations:");
@@ -308,7 +347,7 @@ pub async fn handle_network_command(cmd: NetworkCommands) -> Result<()> {
                 if let Some(tokens) = max_tokens {
                     println!("   Enforced LLM Token Ceiling: {} tokens", tokens);
                 }
-                let policy = microvm_core::EgressPolicy::new(allow_hosts);
+                let policy = build_cli_egress_policy(allow_hosts);
                 microvm_core::run_pingora_egress_server(&listen, policy, &secrets, max_tokens)?;
             } else {
                 let mut routes_map = std::collections::HashMap::new();
@@ -370,7 +409,9 @@ pub async fn handle_network_command(cmd: NetworkCommands) -> Result<()> {
                 listen
             );
             if allow_hosts.is_empty() {
-                println!("   Policy: Default-deny (all external egress blocked except loopback)");
+                println!(
+                    "   Policy: Default-deny (all external and private/loopback egress blocked)"
+                );
             } else {
                 println!("   Allowed destinations (domains, wildcards, CIDRs):");
                 for h in &allow_hosts {
@@ -391,7 +432,7 @@ pub async fn handle_network_command(cmd: NetworkCommands) -> Result<()> {
                 println!("   Hard LLM Token Budget: {} tokens", tokens);
             }
 
-            let policy = microvm_core::EgressPolicy::new(allow_hosts);
+            let policy = build_cli_egress_policy(allow_hosts);
             let sub = microvm_core::SecretSubstitution::new(&secrets);
             let budget = microvm_core::LlmTokenBudget::new(max_tokens);
 

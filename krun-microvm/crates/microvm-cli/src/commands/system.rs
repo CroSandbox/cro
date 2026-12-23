@@ -223,7 +223,10 @@ pub async fn handle_stats(
                 &vm.id
             };
             let short_img = if vm.image.len() > 23 {
-                format!("{}...", &vm.image[..20])
+                format!(
+                    "{}...",
+                    microvm_core::security::truncate_utf8(&vm.image, 20)
+                )
             } else {
                 vm.image
             };

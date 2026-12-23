@@ -17,7 +17,19 @@ pub(crate) fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
 
         if file_type.is_dir() {
             copy_dir_all(&src_p, &dst_p)?;
-        } else {
+        } else if file_type.is_symlink() {
+            // Preserve non-escaping relative symlinks safely instead of dereferencing through fs::copy
+            let target = fs::read_link(&src_p)?;
+            if target.is_absolute()
+                || target
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                continue;
+            }
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&target, &dst_p)?;
+        } else if file_type.is_file() {
             fs::copy(&src_p, &dst_p)?;
         }
     }
@@ -48,7 +60,11 @@ impl StateManager {
         .into_iter()
         .find(|p| p.exists())
         .and_then(|p| fs::read_to_string(p).ok())
-        .and_then(|data| serde_json::from_str::<crate::types::RunnerConfig>(&data).ok());
+        .and_then(|data| serde_json::from_str::<crate::types::RunnerConfig>(&data).ok())
+        .map(|mut cfg| {
+            cfg.secrets.clear();
+            cfg
+        });
 
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -163,10 +179,17 @@ impl StateManager {
             m
         };
 
-        if let Some(ref cfg) = manifest.runner_config {
-            let json = serde_json::to_string_pretty(cfg)?;
-            fs::write(instances_dir.join("runner_config.json"), &json)?;
-            fs::write(instances_dir.join(".krun_config.json"), &json)?;
+        if let Some(mut cfg) = manifest.runner_config.clone() {
+            cfg.secrets.clear();
+            let json = serde_json::to_string_pretty(&cfg)?;
+            crate::security::atomic_write_private(
+                &instances_dir.join("runner_config.json"),
+                json.as_bytes(),
+            )?;
+            crate::security::atomic_write_private(
+                &instances_dir.join(".krun_config.json"),
+                json.as_bytes(),
+            )?;
         }
 
         let new_state = VmState {

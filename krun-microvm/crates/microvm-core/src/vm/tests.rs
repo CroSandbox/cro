@@ -442,3 +442,305 @@ async fn test_builder_rosetta_and_platform() {
 
     std::env::remove_var("ROSETTA_PATH");
 }
+
+#[test]
+fn test_generate_instance_rejects_invalid_instance_id() {
+    let data = tempdir().unwrap();
+    for bad in ["../escape", "bad;id", "", ".hidden", "-lead"] {
+        let builder = MicroVmBuilder::new("alpine:latest").instance_id(bad);
+        assert!(
+            builder.generate_instance(data.path()).is_err(),
+            "expected invalid instance_id '{bad}' to be rejected"
+        );
+    }
+}
+
+fn make_bundle_dir(base: &std::path::Path, cmd: &[&str]) -> (PathBuf, PathBuf) {
+    let bundle_dir = base.join("bundle");
+    let rootfs = bundle_dir.join("rootfs");
+    std::fs::create_dir_all(&rootfs).unwrap();
+    let args_json = serde_json::to_string(cmd).unwrap();
+    let config_json = format!(
+        r#"{{
+        "ociVersion": "1.0.2",
+        "root": {{ "path": "rootfs" }},
+        "process": {{ "user": {{ "uid": 0, "gid": 0 }}, "cwd": "/", "args": {args_json} }}
+    }}"#
+    );
+    std::fs::write(bundle_dir.join("config.json"), config_json).unwrap();
+    (bundle_dir, rootfs)
+}
+
+#[tokio::test]
+async fn test_prepare_rootfs_rejects_file_mount_traversal_and_symlink_parents() {
+    let tmp = tempdir().unwrap();
+    let (bundle_dir, _) = make_bundle_dir(tmp.path(), &["/bin/true"]);
+    let instance_rootfs = tmp.path().join("inst_rootfs");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&instance_rootfs).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+
+    let src = tmp.path().join("host.txt");
+    std::fs::write(&src, b"secret").unwrap();
+
+    let traversal = MicroVmBuilder::from_bundle(&bundle_dir)
+        .unwrap()
+        .file_mount(&src, "../escaped.txt");
+    assert!(
+        traversal
+            .prepare_rootfs("vm-sec-1", &instance_rootfs, &data, false)
+            .await
+            .is_err(),
+        "file_mount with '..' traversal must fail prepare_rootfs"
+    );
+    assert!(!tmp.path().join("escaped.txt").exists());
+
+    // Symlink intermediate directory escape
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, instance_rootfs.join("symdir")).unwrap();
+    let sym_escape = MicroVmBuilder::from_bundle(&bundle_dir)
+        .unwrap()
+        .file_mount(&src, "symdir/pwn.txt");
+    assert!(
+        sym_escape
+            .prepare_rootfs("vm-sec-2", &instance_rootfs, &data, false)
+            .await
+            .is_err(),
+        "file_mount traversing symlink directory inside rootfs must fail"
+    );
+    assert!(!outside.join("pwn.txt").exists());
+}
+
+#[tokio::test]
+async fn test_prepare_rootfs_rejects_shm_size_injection() {
+    let tmp = tempdir().unwrap();
+    let (bundle_dir, _) = make_bundle_dir(tmp.path(), &["/bin/true"]);
+    let instance_rootfs = tmp.path().join("inst_rootfs");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&instance_rootfs).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+
+    let bad = MicroVmBuilder::from_bundle(&bundle_dir)
+        .unwrap()
+        .shm_size("64m; id > /tmp/pwn");
+    assert!(
+        bad.prepare_rootfs("vm-shm-1", &instance_rootfs, &data, false)
+            .await
+            .is_err(),
+        "shm_size with shell injection characters must fail prepare_rootfs"
+    );
+
+    let instance_rootfs_ok = tmp.path().join("inst_rootfs_ok");
+    std::fs::create_dir_all(&instance_rootfs_ok).unwrap();
+    let valid = MicroVmBuilder::from_bundle(&bundle_dir)
+        .unwrap()
+        .shm_size("128M");
+    valid
+        .prepare_rootfs("vm-shm-2", &instance_rootfs_ok, &data, false)
+        .await
+        .unwrap();
+    let init_sh = std::fs::read_to_string(instance_rootfs_ok.join("krun-init.sh")).unwrap();
+    assert!(init_sh.contains("size=134217728"));
+}
+
+#[tokio::test]
+async fn test_configure_networking_wires_hitl_approval_live() {
+    use crate::net::approval::{ApprovalPolicy, ApprovalStore, ApprovalTrigger};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tmp = tempdir().unwrap();
+    let instance_dir = tmp.path().join("inst");
+    let instance_rootfs = tmp.path().join("rootfs");
+    std::fs::create_dir_all(&instance_dir).unwrap();
+    std::fs::create_dir_all(&instance_rootfs).unwrap();
+
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = upstream.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                .await;
+        }
+    });
+
+    let store = std::sync::Arc::new(ApprovalStore::new());
+    let policy = ApprovalPolicy::new()
+        .with_trigger(ApprovalTrigger::AllMutating)
+        .with_timeout(3);
+
+    let builder = MicroVmBuilder::new("alpine:latest")
+        .allow_host(upstream_addr.to_string())
+        .default_deny(true)
+        .approval_policy(policy)
+        .approval_store(store.clone());
+
+    let (_gateway, proxy_opt, _proxy_port, _sock) = builder
+        .configure_networking("vm-hitl-wire", &instance_dir, &instance_rootfs)
+        .await
+        .unwrap();
+
+    let proxy = proxy_opt.expect("proxy must be started when egress rules active");
+    let store_decider = store.clone();
+    tokio::spawn(async move {
+        for _ in 0..80 {
+            let pending = store_decider.list_pending().await;
+            if let Some(item) = pending.first() {
+                store_decider.decide(&item.id, false).await.unwrap();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    });
+
+    let mut client = tokio::net::TcpStream::connect(("127.0.0.1", proxy.port()))
+        .await
+        .unwrap();
+    let req = format!(
+        "POST http://{upstream_addr}/mutate HTTP/1.1\r\nHost: {upstream_addr}\r\nContent-Length: 4\r\n\r\ntest"
+    );
+    client.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut resp))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&resp).contains("403 Forbidden"),
+        "HITL denial must block POST through MicroVmBuilder-configured proxy, got: {}",
+        String::from_utf8_lossy(&resp)
+    );
+}
+
+#[tokio::test]
+async fn test_capability_policy_and_scoped_header_injection_wired_on_builder() {
+    use crate::capability::CapabilityPolicy;
+    use crate::net::injection::{CredentialInjectionRule, InjectionAction};
+    use crate::secrets::CredentialScope;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tmp = tempdir().unwrap();
+    let (bundle_dir, _) = make_bundle_dir(tmp.path(), &["gdb", "-p", "1"]);
+    let rootfs = tmp.path().join("inst_cap_rootfs");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&rootfs).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+
+    // 1. Denied executable rejected BEFORE krun-init.sh wrapping
+    let exec_denied = MicroVmBuilder::from_bundle(&bundle_dir)
+        .unwrap()
+        .capability_policy(CapabilityPolicy::hardened_agent_sandbox());
+    assert!(exec_denied
+        .prepare_rootfs("vm-cap-1", &rootfs, &data, false)
+        .await
+        .is_err());
+
+    // 2. Denied file_mount rejected by CapabilityPolicy
+    let (ok_bundle, _) = make_bundle_dir(tmp.path(), &["/bin/true"]);
+    let src_file = tmp.path().join("key.txt");
+    std::fs::write(&src_file, b"k").unwrap();
+    let fs_denied = MicroVmBuilder::from_bundle(&ok_bundle)
+        .unwrap()
+        .file_mount(&src_file, "/etc/shadow")
+        .capability_policy(CapabilityPolicy::hardened_agent_sandbox());
+    assert!(fs_denied
+        .prepare_rootfs("vm-cap-2", &rootfs, &data, false)
+        .await
+        .is_err());
+
+    // 3. allow_network = false forces offline even if builder did not call .no_network(true)
+    let mut no_net_policy = CapabilityPolicy::hardened_agent_sandbox();
+    no_net_policy.allow_network = false;
+    let offline_builder = MicroVmBuilder::new("alpine:latest")
+        .allow_host("127.0.0.1:8080")
+        .capability_policy(no_net_policy);
+    let inst_dir = tmp.path().join("inst_offline");
+    let off_rootfs = tmp.path().join("off_rootfs");
+    std::fs::create_dir_all(&inst_dir).unwrap();
+    std::fs::create_dir_all(&off_rootfs).unwrap();
+    let (_host, proxy_opt, port_opt, sock_opt) = offline_builder
+        .configure_networking("vm-cap-off", &inst_dir, &off_rootfs)
+        .await
+        .unwrap();
+    assert!(proxy_opt.is_none());
+    assert!(port_opt.is_none());
+    assert!(sock_opt.is_none());
+
+    // 4. header_injection + credential_scope enforced live
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = upstream.accept().await {
+            let mut b = [0u8; 4096];
+            let n = s.read(&mut b).await.unwrap();
+            let req = String::from_utf8_lossy(&b[..n]);
+            assert!(req.contains("x-api-token: secret_xyz"));
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                .await;
+        }
+    });
+
+    let mut inj = crate::net::HeaderInjectionEngine::new();
+    inj.add_scoped_rule(
+        CredentialInjectionRule {
+            host_pattern: "127.0.0.1".to_string(),
+            path_prefix: None,
+            action: InjectionAction::SetApiKey {
+                header_name: "x-api-token".to_string(),
+                key: "secret_xyz".to_string(),
+            },
+        },
+        "SCOPED_KEY",
+    );
+    let scope = CredentialScope::new("SCOPED_KEY")
+        .with_host("127.0.0.1")
+        .with_method("GET")
+        .with_path("/v1/ok");
+
+    let builder = MicroVmBuilder::new("alpine:latest")
+        .allow_host(upstream_addr.to_string())
+        .default_deny(true)
+        .header_injection(inj)
+        .credential_scope(scope);
+
+    let inst_wire = tmp.path().join("inst_wire");
+    let wire_rootfs = tmp.path().join("wire_rootfs");
+    std::fs::create_dir_all(&inst_wire).unwrap();
+    std::fs::create_dir_all(&wire_rootfs).unwrap();
+
+    let (_h, proxy_opt, _p, _s) = builder
+        .configure_networking("vm-wire", &inst_wire, &wire_rootfs)
+        .await
+        .unwrap();
+    let proxy = proxy_opt.unwrap();
+
+    let mut c1 = tokio::net::TcpStream::connect(("127.0.0.1", proxy.port()))
+        .await
+        .unwrap();
+    c1.write_all(
+        format!("POST http://{upstream_addr}/v1/ok HTTP/1.1\r\nHost: {upstream_addr}\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut r1 = Vec::new();
+    c1.read_to_end(&mut r1).await.unwrap();
+    assert!(String::from_utf8_lossy(&r1).contains("403 Forbidden"));
+
+    let mut c2 = tokio::net::TcpStream::connect(("127.0.0.1", proxy.port()))
+        .await
+        .unwrap();
+    c2.write_all(
+        format!("GET http://{upstream_addr}/v1/ok HTTP/1.1\r\nHost: {upstream_addr}\r\n\r\n")
+            .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut r2 = Vec::new();
+    c2.read_to_end(&mut r2).await.unwrap();
+    assert!(String::from_utf8_lossy(&r2).contains("200 OK"));
+}

@@ -7,14 +7,18 @@
 //! in an async pause state while notifying human operators via CLI or WebUI to Approve/Deny.
 
 use crate::net::host_matcher::host_pattern_matches;
+use crate::security::{atomic_write_private, ensure_private_dir, validate_identifier};
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{oneshot, RwLock};
+
+static GLOBAL_APPROVAL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Computes a canonical cryptographic SHA-256 digest of an HTTP request method, target, and payload.
 pub fn compute_payload_digest(method: &str, host: &str, path: &str, payload: &[u8]) -> String {
@@ -81,6 +85,8 @@ pub struct ApprovalPolicy {
     pub enabled: bool,
     pub default_timeout_secs: u64,
     pub triggers: Vec<ApprovalTrigger>,
+    #[serde(default)]
+    pub exempt_connect_hosts: Vec<String>,
 }
 
 impl ApprovalPolicy {
@@ -89,6 +95,7 @@ impl ApprovalPolicy {
             enabled: false,
             default_timeout_secs: 60,
             triggers: Vec::new(),
+            exempt_connect_hosts: Vec::new(),
         }
     }
 
@@ -103,12 +110,48 @@ impl ApprovalPolicy {
         self
     }
 
+    pub fn with_exempt_connect_host(mut self, host_pattern: impl Into<String>) -> Self {
+        self.exempt_connect_hosts.push(host_pattern.into());
+        self
+    }
+
+    pub fn is_connect_exempt(&self, host: &str) -> bool {
+        self.exempt_connect_hosts
+            .iter()
+            .any(|pattern| host_pattern_matches(pattern, host))
+    }
+
+    /// True if configured triggers require inspectable HTTP methods/paths/keywords for `host`.
+    pub fn triggers_require_l7_for_host(&self, host: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        self.triggers.iter().any(|trigger| match trigger {
+            ApprovalTrigger::DestructiveKeywords => true,
+            ApprovalTrigger::ExplicitRule {
+                host_pattern,
+                path_prefix,
+                method,
+            } => {
+                host_pattern_matches(host_pattern, host)
+                    && (path_prefix.is_some()
+                        || method
+                            .as_ref()
+                            .is_some_and(|m| !m.eq_ignore_ascii_case("CONNECT")))
+            }
+            ApprovalTrigger::AllMutating => false,
+        })
+    }
+
     pub fn requires_approval(&self, method: &str, host: &str, path: &str) -> bool {
         if !self.enabled {
             return false;
         }
 
         let m_upper = method.to_ascii_uppercase();
+        if m_upper == "CONNECT" && self.is_connect_exempt(host) {
+            return false;
+        }
 
         for trigger in &self.triggers {
             match trigger {
@@ -117,11 +160,15 @@ impl ApprovalPolicy {
                         || m_upper == "PUT"
                         || m_upper == "DELETE"
                         || m_upper == "PATCH"
+                        || m_upper == "CONNECT"
                     {
                         return true;
                     }
                 }
                 ApprovalTrigger::DestructiveKeywords => {
+                    if m_upper == "CONNECT" {
+                        return true;
+                    }
                     let path_lower = path.to_ascii_lowercase();
                     if path_lower.contains("delete")
                         || path_lower.contains("destroy")
@@ -204,7 +251,7 @@ impl RequestSummarizer {
         // 6. Generic preview
         if let Some(snippet) = body_snippet {
             let truncated = if snippet.len() > 80 {
-                format!("{}...", &snippet[..80])
+                format!("{}...", crate::security::truncate_utf8(snippet, 80))
             } else {
                 snippet.to_string()
             };
@@ -217,10 +264,11 @@ impl RequestSummarizer {
 
 /// Global storage for holding and deciding pending approvals, supporting both in-process
 /// oneshot channels and cross-process file-backed synchronization.
+type PendingApprovalsMap = Arc<RwLock<HashMap<String, (PendingApproval, oneshot::Sender<bool>)>>>;
+
 pub struct ApprovalStore {
-    id_counter: AtomicU64,
-    pending: RwLock<HashMap<String, (PendingApproval, oneshot::Sender<bool>)>>,
-    history: RwLock<Vec<PendingApproval>>,
+    pending: PendingApprovalsMap,
+    history: Arc<RwLock<Vec<PendingApproval>>>,
     storage_dir: Option<PathBuf>,
 }
 
@@ -233,23 +281,18 @@ impl Default for ApprovalStore {
 impl ApprovalStore {
     pub fn new() -> Self {
         Self {
-            id_counter: AtomicU64::new(1),
-            pending: RwLock::new(HashMap::new()),
-            history: RwLock::new(Vec::new()),
+            pending: Arc::new(RwLock::new(HashMap::new())),
+            history: Arc::new(RwLock::new(Vec::new())),
             storage_dir: None,
         }
     }
 
     pub fn with_storage_dir(mut self, path: impl Into<PathBuf>) -> Self {
         let p = path.into();
-        if let Err(e) = std::fs::create_dir_all(p.join("pending")) {
-            tracing::warn!("Failed to create pending approvals dir: {e}");
-        }
-        if let Err(e) = std::fs::create_dir_all(p.join("decisions")) {
-            tracing::warn!("Failed to create decisions approvals dir: {e}");
-        }
-        if let Err(e) = std::fs::create_dir_all(p.join("history")) {
-            tracing::warn!("Failed to create history approvals dir: {e}");
+        for sub in ["pending", "decisions", "history"] {
+            if let Err(e) = ensure_private_dir(&p.join(sub)) {
+                tracing::warn!("Failed to create {sub} approvals dir: {e}");
+            }
         }
         self.storage_dir = Some(p);
         self
@@ -271,7 +314,7 @@ impl ApprovalStore {
         let preview = if !payload.is_empty() {
             let s = String::from_utf8_lossy(payload);
             let truncated = if s.len() > 120 {
-                format!("{}...", &s[..120])
+                format!("{}...", crate::security::truncate_utf8(&s, 120))
             } else {
                 s.to_string()
             };
@@ -286,12 +329,17 @@ impl ApprovalStore {
         let payload_digest = compute_payload_digest(&m, &h, &p, payload);
         let payload_size = payload.len();
 
-        let id_num = self.id_counter.fetch_add(1, Ordering::SeqCst);
-        let id = format!("appr_{:06x}", id_num);
-        let now = SystemTime::now()
+        let seq = GLOBAL_APPROVAL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let now_dur = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+            .unwrap_or_default();
+        let id = format!(
+            "appr_{:x}_{:x}_{:04x}",
+            now_dur.as_millis(),
+            std::process::id(),
+            seq
+        );
+        let now = now_dur.as_secs();
 
         let summary = RequestSummarizer::summarize(&m, &h, &p, preview.as_deref());
 
@@ -313,9 +361,9 @@ impl ApprovalStore {
 
         if let Some(ref dir) = self.storage_dir {
             let file_path = dir.join("pending").join(format!("{}.json", id));
-            match serde_json::to_string_pretty(&pending_item) {
+            match serde_json::to_vec_pretty(&pending_item) {
                 Ok(data) => {
-                    if let Err(e) = std::fs::write(&file_path, data) {
+                    if let Err(e) = atomic_write_private(&file_path, &data) {
                         tracing::warn!(
                             "Failed to persist pending approval file '{file_path:?}': {e}"
                         );
@@ -332,6 +380,47 @@ impl ApprovalStore {
             .write()
             .await
             .insert(id.clone(), (pending_item, tx));
+
+        if let Some(ref dir) = self.storage_dir {
+            let dir_clone = dir.clone();
+            let id_clone = id.clone();
+            let pending_arc = Arc::clone(&self.pending);
+            let history_arc = Arc::clone(&self.history);
+            tokio::spawn(async move {
+                let decision_path = dir_clone
+                    .join("decisions")
+                    .join(format!("{}.json", id_clone));
+                loop {
+                    if !pending_arc.read().await.contains_key(&id_clone) {
+                        break;
+                    }
+                    if let Ok(content) = std::fs::read_to_string(&decision_path) {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
+                            let file_id = val.get("id").and_then(|v| v.as_str());
+                            let approved_opt = val.get("approved").and_then(|v| v.as_bool());
+                            if file_id == Some(id_clone.as_str()) {
+                                if let Some(approved) = approved_opt {
+                                    let _ = std::fs::remove_file(&decision_path);
+                                    if let Some((mut item, tx)) =
+                                        pending_arc.write().await.remove(&id_clone)
+                                    {
+                                        item.status = if approved {
+                                            ApprovalStatus::Approved
+                                        } else {
+                                            ApprovalStatus::Denied
+                                        };
+                                        history_arc.write().await.push(item);
+                                        let _ = tx.send(approved);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            });
+        }
 
         (id, rx)
     }
@@ -372,6 +461,7 @@ impl ApprovalStore {
         path: &str,
         current_payload: &[u8],
     ) -> Result<()> {
+        validate_identifier(id, 64)?;
         let computed = compute_payload_digest(method, host, path, current_payload);
         let pending = self.pending.read().await;
         if let Some((item, _)) = pending.get(id) {
@@ -409,6 +499,7 @@ impl ApprovalStore {
         approved: bool,
         expected_digest: Option<&str>,
     ) -> Result<bool> {
+        validate_identifier(id, 64)?;
         if let Some(expected) = expected_digest {
             let pending = self.pending.read().await;
             if let Some((item, _)) = pending.get(id) {
@@ -427,6 +518,7 @@ impl ApprovalStore {
     /// Decides on an approval request.
     /// Returns Ok(true) if the request was found and updated, Ok(false) if not found.
     pub async fn decide(&self, id: &str, approved: bool) -> Result<bool> {
+        validate_identifier(id, 64)?;
         let item_opt = self.pending.write().await.remove(id);
 
         if let Some((mut item, tx)) = item_opt {
@@ -438,13 +530,15 @@ impl ApprovalStore {
 
             if let Some(ref dir) = self.storage_dir {
                 let pending_path = dir.join("pending").join(format!("{}.json", id));
-                if let Err(e) = std::fs::remove_file(&pending_path) {
-                    tracing::warn!("Failed to remove resolved approval from pending dir '{pending_path:?}': {e}");
+                if pending_path.exists() {
+                    if let Err(e) = std::fs::remove_file(&pending_path) {
+                        tracing::warn!("Failed to remove resolved approval from pending dir '{pending_path:?}': {e}");
+                    }
                 }
                 let history_file = dir.join("history").join(format!("{}.json", id));
-                match serde_json::to_string_pretty(&item) {
+                match serde_json::to_vec_pretty(&item) {
                     Ok(data) => {
-                        if let Err(e) = std::fs::write(&history_file, data) {
+                        if let Err(e) = atomic_write_private(&history_file, &data) {
                             tracing::warn!(
                                 "Failed to write history approval file '{history_file:?}': {e}"
                             );
@@ -462,6 +556,10 @@ impl ApprovalStore {
         } else {
             // Check file-backed store if present
             if let Some(ref dir) = self.storage_dir {
+                let pending_file = dir.join("pending").join(format!("{}.json", id));
+                if !pending_file.exists() {
+                    return Ok(false);
+                }
                 Self::cli_decide(dir, id, approved)?;
                 return Ok(true);
             }
@@ -479,8 +577,8 @@ impl ApprovalStore {
                     tracing::warn!("Failed to remove timed out approval '{pending_path:?}': {e}");
                 }
                 let history_file = dir.join("history").join(format!("{}.json", id));
-                if let Ok(data) = serde_json::to_string_pretty(&item) {
-                    if let Err(e) = std::fs::write(&history_file, data) {
+                if let Ok(data) = serde_json::to_vec_pretty(&item) {
+                    if let Err(e) = atomic_write_private(&history_file, &data) {
                         tracing::warn!("Failed to write history file for timed out approval '{history_file:?}': {e}");
                     }
                 }
@@ -560,6 +658,7 @@ impl ApprovalStore {
 
     /// CLI/Cross-process helper: writes an external decision for a pending approval.
     pub fn cli_decide(storage_dir: &Path, id: &str, approved: bool) -> Result<()> {
+        validate_identifier(id, 64)?;
         let pending_file = storage_dir.join("pending").join(format!("{}.json", id));
         if !pending_file.exists() {
             bail!("Approval request '{}' not found in pending queue", id);
@@ -573,24 +672,21 @@ impl ApprovalStore {
             ApprovalStatus::Denied
         };
 
-        // Write decision notification file for waiting process
+        // Write decision notification file atomically for waiting process
         let decision_file = storage_dir.join("decisions").join(format!("{}.json", id));
         let decision_data = serde_json::json!({
             "id": id,
             "approved": approved,
             "timestamp": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
         });
-        std::fs::write(
-            &decision_file,
-            serde_json::to_string_pretty(&decision_data)?,
-        )?;
+        atomic_write_private(&decision_file, &serde_json::to_vec_pretty(&decision_data)?)?;
 
         // Move from pending to history
         if let Err(e) = std::fs::remove_file(&pending_file) {
             tracing::warn!("Failed to remove pending file '{pending_file:?}': {e}");
         }
         let history_file = storage_dir.join("history").join(format!("{}.json", id));
-        if let Err(e) = std::fs::write(&history_file, serde_json::to_string_pretty(&item)?) {
+        if let Err(e) = atomic_write_private(&history_file, &serde_json::to_vec_pretty(&item)?) {
             tracing::warn!("Failed to write history file '{history_file:?}': {e}");
         }
 
@@ -822,5 +918,99 @@ mod tests {
         assert!(ok_res.unwrap());
 
         assert!(rx.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_approval_store_cross_process_decision_wakeup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ApprovalStore::new().with_storage_dir(dir.path()));
+
+        let (id, rx) = store
+            .submit_with_payload(
+                "vm-cross",
+                "127.0.0.1",
+                "POST",
+                "api.example.com",
+                443,
+                "/v1/pay",
+                b"{\"amount\":10}",
+            )
+            .await;
+
+        let pending = ApprovalStore::cli_list_pending(dir.path()).unwrap();
+        assert!(pending.iter().any(|p| p.id == id));
+
+        // Simulate a separate `cro approval approve <id>` process writing decisions/<id>.json
+        ApprovalStore::cli_decide(dir.path(), &id, true).unwrap();
+
+        let approved = tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+            .await
+            .expect("submit_with_payload should be awakened by cli_decide")
+            .expect("oneshot sender should not drop");
+        assert!(approved);
+    }
+
+    #[tokio::test]
+    async fn test_approval_store_rejects_traversal_id() {
+        let dir = tempfile::tempdir().unwrap();
+        for bad_id in ["../escape", "a/b", "bad;id", ".hidden", "-lead"] {
+            let err = ApprovalStore::cli_decide(dir.path(), bad_id, true)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("Identifier"),
+                "expected identifier validation error for {bad_id}, got: {err}"
+            );
+        }
+        let store = ApprovalStore::new();
+        assert!(store
+            .verify_payload("../escape", "POST", "example.com", "/", b"x")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Identifier"));
+    }
+
+    #[tokio::test]
+    async fn test_approval_store_generates_unique_ids_across_instances() {
+        let store1 = ApprovalStore::new();
+        let store2 = ApprovalStore::new();
+        let (id1, _rx1) = store1
+            .submit("vm-1", "127.0.0.1", "POST", "example.com", 443, "/a", None)
+            .await;
+        let (id2, _rx2) = store2
+            .submit("vm-2", "127.0.0.1", "POST", "example.com", 443, "/b", None)
+            .await;
+        assert_ne!(id1, id2);
+    }
+
+    #[tokio::test]
+    async fn test_approval_store_multibyte_utf8_and_missing_decide() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ApprovalStore::new().with_storage_dir(dir.path());
+
+        let emoji_payload = "a🚀🔥🎉".repeat(30); // > 120 bytes multi-byte UTF-8 landing mid-codepoint at 80 and 120
+        let summary = RequestSummarizer::summarize(
+            "POST",
+            "api.example.com",
+            "/v1/messages",
+            Some(&emoji_payload),
+        );
+        assert!(summary.contains("..."));
+
+        let (_id, _rx) = store
+            .submit_with_payload(
+                "vm-utf8",
+                "127.0.0.1",
+                "POST",
+                "api.example.com",
+                443,
+                "/v1/messages",
+                emoji_payload.as_bytes(),
+            )
+            .await;
+
+        let decided = store.decide("appr_nonexistent_1234", true).await.unwrap();
+        assert!(!decided);
     }
 }

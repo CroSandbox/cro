@@ -4,6 +4,9 @@
 pub mod builder;
 pub mod kernel;
 pub mod lifecycle;
+mod net_prep;
+mod rootfs_prep;
+mod runner_exec;
 pub mod runtime;
 
 #[cfg(test)]

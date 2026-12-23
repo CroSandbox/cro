@@ -61,6 +61,10 @@ pub struct MicroVmBuilder {
     pub(crate) shm_size: Option<String>,
     pub(crate) approval_policy: Option<crate::net::ApprovalPolicy>,
     pub(crate) approval_store: Option<std::sync::Arc<crate::net::ApprovalStore>>,
+    pub(crate) header_injection: Option<crate::net::HeaderInjectionEngine>,
+    pub(crate) scope_authorizer: Option<crate::secrets::ScopeAuthorizer>,
+    pub(crate) credential_scopes: Vec<crate::secrets::CredentialScope>,
+    pub(crate) capability_policy: Option<crate::capability::CapabilityPolicy>,
     pub(crate) fs_overlays: Vec<FsOverlayEntry>,
     pub(crate) smbios_oem_strings: Vec<String>,
     pub(crate) balloon_reporting_mode: Option<FreePageReportingMode>,
@@ -119,6 +123,10 @@ impl MicroVmBuilder {
             shm_size: None,
             approval_policy: None,
             approval_store: None,
+            header_injection: None,
+            scope_authorizer: None,
+            credential_scopes: Vec::new(),
+            capability_policy: None,
             fs_overlays: Vec::new(),
             smbios_oem_strings: Vec::new(),
             balloon_reporting_mode: None,
@@ -555,6 +563,30 @@ impl MicroVmBuilder {
     /// Sets a shared ApprovalStore for tracking and deciding on intercepted requests.
     pub fn approval_store(mut self, store: std::sync::Arc<crate::net::ApprovalStore>) -> Self {
         self.approval_store = Some(store);
+        self
+    }
+
+    /// Configures a host-side HeaderInjectionEngine for zero-trust credential injection.
+    pub fn header_injection(mut self, engine: crate::net::HeaderInjectionEngine) -> Self {
+        self.header_injection = Some(engine);
+        self
+    }
+
+    /// Attaches a fine-grained CredentialScope for outbound secret authorization.
+    pub fn credential_scope(mut self, scope: crate::secrets::CredentialScope) -> Self {
+        self.credential_scopes.push(scope);
+        self
+    }
+
+    /// Attaches a pre-configured ScopeAuthorizer for outbound proxy credential enforcement.
+    pub fn scope_authorizer(mut self, authorizer: crate::secrets::ScopeAuthorizer) -> Self {
+        self.scope_authorizer = Some(authorizer);
+        self
+    }
+
+    /// Attaches a CapabilityPolicy enforced on exec, filesystem mounts, network, and runner config.
+    pub fn capability_policy(mut self, policy: crate::capability::CapabilityPolicy) -> Self {
+        self.capability_policy = Some(policy);
         self
     }
 

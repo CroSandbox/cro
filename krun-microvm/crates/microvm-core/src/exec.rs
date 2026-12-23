@@ -23,6 +23,10 @@ pub struct ExecRequest {
     /// Whether to allocate a pseudo-terminal (TTY).
     #[serde(default)]
     pub tty: bool,
+    /// Opt-in flag allowing `exec_in_guest_rootfs` to fall back to host `PATH`.
+    /// Defaults to `false` (fail closed when binary is missing from guest rootfs).
+    #[serde(default)]
+    pub allow_host_path: bool,
 }
 
 impl ExecRequest {
@@ -32,7 +36,13 @@ impl ExecRequest {
             env: Vec::new(),
             workdir: None,
             tty: false,
+            allow_host_path: false,
         }
+    }
+
+    pub fn with_allow_host_path(mut self, allow: bool) -> Self {
+        self.allow_host_path = allow;
+        self
     }
 
     pub fn with_env(mut self, env: Vec<String>) -> Self {
@@ -106,8 +116,11 @@ pub async fn exec_in_microvm(
         bail!("Exec command cannot be empty");
     }
 
-    // 1. Check if an in-guest agent port file exists (e.g. forwarded by TSI or network manager)
+    // Enforce attached CapabilityPolicy (if present on instance runner_config.json)
     let instance_dir = socket_path.parent().unwrap_or(rootfs_path);
+    enforce_instance_exec_policy(instance_dir, &req.cmd)?;
+
+    // 1. Check if an in-guest agent port file exists (e.g. forwarded by TSI or network manager)
     let agent_port_file = instance_dir.join("agent.port");
     if agent_port_file.exists() {
         if let Ok(port_str) = std::fs::read_to_string(&agent_port_file) {
@@ -189,6 +202,9 @@ pub async fn exec_via_tcp_agent(host: &str, port: u16, req: &ExecRequest) -> Res
 /// for offline container provisioning, rootfs setup, or mock testing environments.
 /// In-microVM execution in live instances must use [`exec_in_microvm`].
 pub async fn exec_in_guest_rootfs(rootfs_path: &Path, req: &ExecRequest) -> Result<ExecResponse> {
+    if req.cmd.is_empty() {
+        bail!("Exec command cannot be empty");
+    }
     if !rootfs_path.exists() {
         bail!(
             "Guest rootfs path does not exist: {}",
@@ -196,49 +212,82 @@ pub async fn exec_in_guest_rootfs(rootfs_path: &Path, req: &ExecRequest) -> Resu
         );
     }
 
+    if let Some(parent) = rootfs_path.parent() {
+        enforce_instance_exec_policy(parent, &req.cmd)?;
+    }
+
+    let canon_rootfs = rootfs_path
+        .canonicalize()
+        .with_context(|| format!("Failed to canonicalize rootfs '{}'", rootfs_path.display()))?;
+
     let program = &req.cmd[0];
     let args = &req.cmd[1..];
 
-    // Check if program exists in rootfs /bin, /usr/bin, /sbin, or relative to rootfs
-    let candidate_path = if program.starts_with('/') {
-        let rel = program.strip_prefix('/').unwrap_or(program);
-        rootfs_path.join(rel)
+    let candidate_path = if program.contains('/') {
+        let rel = program.trim_start_matches('/');
+        crate::security::ensure_lexical_contained(rootfs_path, Path::new(rel))?
     } else {
         let in_bin = rootfs_path.join("bin").join(program);
         let in_usr_bin = rootfs_path.join("usr/bin").join(program);
+        let in_root = crate::security::ensure_lexical_contained(rootfs_path, Path::new(program))?;
         if in_bin.exists() {
             in_bin
         } else if in_usr_bin.exists() {
             in_usr_bin
         } else {
-            rootfs_path.join(program)
+            in_root
         }
     };
 
     let exec_binary = if candidate_path.exists() {
-        candidate_path
-    } else {
-        // Fallback to host PATH if binary not directly resolved inside guest rootfs
+        let canon_bin = candidate_path.canonicalize().with_context(|| {
+            format!(
+                "Failed to resolve candidate guest binary '{}'",
+                candidate_path.display()
+            )
+        })?;
+        if !canon_bin.starts_with(&canon_rootfs) {
+            bail!(
+                "Guest executable '{}' resolves via symlink outside rootfs",
+                program
+            );
+        }
+        canon_bin
+    } else if req.allow_host_path {
         PathBuf::from(program)
+    } else {
+        bail!(
+            "Executable '{}' not found inside guest rootfs '{}' (host PATH fallback disabled)",
+            program,
+            rootfs_path.display()
+        );
     };
 
     let mut cmd = tokio::process::Command::new(exec_binary);
     cmd.args(args);
+    cmd.env_clear();
+    cmd.env(
+        "PATH",
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    );
 
     if let Some(ref wd) = req.workdir {
-        let resolved_wd = if wd.starts_with('/') {
-            let rel = wd.strip_prefix('/').unwrap_or(wd);
-            rootfs_path.join(rel)
-        } else {
-            rootfs_path.join(wd)
-        };
-        if resolved_wd.exists() {
-            cmd.current_dir(resolved_wd);
-        } else {
-            cmd.current_dir(rootfs_path);
+        let rel_wd = wd.trim_start_matches('/');
+        let resolved_wd =
+            crate::security::ensure_lexical_contained(rootfs_path, Path::new(rel_wd))?;
+        if !resolved_wd.exists() {
+            bail!(
+                "Working directory '{}' does not exist inside guest rootfs",
+                wd
+            );
         }
+        let canon_wd = resolved_wd.canonicalize()?;
+        if !canon_wd.starts_with(&canon_rootfs) {
+            bail!("Working directory '{}' resolves outside guest rootfs", wd);
+        }
+        cmd.current_dir(canon_wd);
     } else {
-        cmd.current_dir(rootfs_path);
+        cmd.current_dir(&canon_rootfs);
     }
 
     for env_str in &req.env {
@@ -262,6 +311,28 @@ pub async fn exec_in_guest_rootfs(rootfs_path: &Path, req: &ExecRequest) -> Resu
         stderr,
         error: None,
     })
+}
+
+fn enforce_instance_exec_policy(instance_dir: &Path, cmd: &[String]) -> Result<()> {
+    let cfg_path = instance_dir.join("runner_config.json");
+    if cfg_path.exists() {
+        let data = std::fs::read_to_string(&cfg_path).with_context(|| {
+            format!(
+                "Security: failed reading instance policy config '{}'",
+                cfg_path.display()
+            )
+        })?;
+        let cfg = serde_json::from_str::<crate::types::RunnerConfig>(&data).with_context(|| {
+            format!(
+                "Security: failed parsing instance policy config '{}'",
+                cfg_path.display()
+            )
+        })?;
+        if let Some(ref policy) = cfg.capability_policy {
+            policy.authorize_exec(cmd)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -296,7 +367,8 @@ mod tests {
     #[tokio::test]
     async fn test_exec_in_guest_rootfs_basic() {
         let tmp = tempfile::tempdir().unwrap();
-        let req = ExecRequest::new(vec!["echo".to_string(), "krun-exec-test".to_string()]);
+        let req = ExecRequest::new(vec!["echo".to_string(), "krun-exec-test".to_string()])
+            .with_allow_host_path(true);
         let resp = exec_in_guest_rootfs(tmp.path(), &req).await.unwrap();
         assert_eq!(resp.exit_code, 0);
         assert!(resp.stdout.contains("krun-exec-test"));
@@ -314,5 +386,16 @@ mod tests {
         assert!(res.is_err());
         let err = res.err().unwrap().to_string();
         assert!(err.contains("not reachable"));
+    }
+
+    #[test]
+    fn test_enforce_instance_exec_policy_fails_closed_on_corrupt_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("runner_config.json"), b"{invalid json").unwrap();
+        let res = enforce_instance_exec_policy(tmp.path(), &["/bin/ls".to_string()]);
+        assert!(
+            res.is_err(),
+            "corrupt runner_config.json must fail closed instead of skipping CapabilityPolicy"
+        );
     }
 }

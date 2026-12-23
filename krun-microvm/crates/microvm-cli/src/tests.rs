@@ -1629,3 +1629,113 @@ fn test_cli_parse_kube() {
         _ => panic!("Expected KubeCommands::Down"),
     }
 }
+
+#[test]
+fn test_cli_git_and_network_target_validation_prevents_injection() {
+    use crate::commands::network::validate_probe_target;
+    use crate::commands::sandbox::{build_sandbox_startup_script, validate_git_input};
+
+    for malicious in [
+        "--upload-pack=sh -c id",
+        "-c core.sshCommand=id",
+        "https://github.com/a/b; rm -rf /",
+        "$(whoami)",
+        "main && id",
+        "bad\nline",
+        "",
+    ] {
+        assert!(
+            validate_git_input(malicious, "repo").is_err(),
+            "expected git validation to reject '{malicious}'"
+        );
+    }
+    assert!(validate_git_input("https://github.com/org/repo.git", "repo").is_ok());
+    assert!(validate_git_input("abc123def", "cherry-pick").is_ok());
+    assert!(validate_git_input("feature/hardening_1", "cherry-pick").is_ok());
+
+    let script = build_sandbox_startup_script(true, true, &[]);
+    assert!(!script.contains("safe.directory '*'"));
+    assert!(script.contains("git clone -- \"$CRO_GIT_REPO\" ."));
+    assert!(script.contains("git -c safe.directory=/workspace cherry-pick -- \"$CRO_CHERRY_PICK\""));
+
+    for bad_target in [
+        "127.0.0.1; id",
+        "example.com && cat /etc/passwd",
+        "-c evil",
+        "bad target",
+        "foo\nbar",
+        "",
+    ] {
+        assert!(
+            validate_probe_target(bad_target).is_err(),
+            "expected network probe validation to reject '{bad_target}'"
+        );
+    }
+    assert!(validate_probe_target("api.openai.com").is_ok());
+    assert!(validate_probe_target("192.168.127.1").is_ok());
+    assert!(validate_probe_target("[::1]").is_ok());
+}
+
+#[test]
+fn test_cli_parse_capability_policy_flag() {
+    let run_cli = Cli::try_parse_from(vec![
+        "cro",
+        "run",
+        "--capability-policy",
+        "/etc/cro/cap.json",
+        "alpine:latest",
+    ])
+    .unwrap();
+    match run_cli.command {
+        Commands::Run(r) => {
+            assert_eq!(
+                r.capability_policy,
+                Some(PathBuf::from("/etc/cro/cap.json"))
+            );
+        }
+        _ => panic!("Expected Commands::Run"),
+    }
+
+    let sb_cli = Cli::try_parse_from(vec![
+        "cro",
+        "sandbox",
+        "--capability-policy",
+        "/tmp/policy.json",
+    ])
+    .unwrap();
+    match sb_cli.command {
+        Commands::Sandbox {
+            capability_policy, ..
+        } => {
+            assert_eq!(capability_policy, Some(PathBuf::from("/tmp/policy.json")));
+        }
+        _ => panic!("Expected Commands::Sandbox"),
+    }
+}
+
+#[test]
+fn test_truncate_str_multibyte_utf8_does_not_panic() {
+    let out = crate::utils::truncate_str("🚀🔥🎉✨abcdef", 6);
+    assert!(out.ends_with("..."));
+
+    let empty_policy = crate::commands::network::build_cli_egress_policy(vec![]);
+    assert!(empty_policy.default_deny);
+    assert!(!empty_policy.is_allowed("example.com", 443));
+
+    let direct_cmd = crate::commands::sandbox::resolve_sandbox_cmd(
+        false,
+        false,
+        &["python3".to_string(), "app.py".to_string()],
+    );
+    assert_eq!(direct_cmd, vec!["python3", "app.py"]);
+    let restrictive_cap =
+        microvm_core::capability::CapabilityPolicy::unrestricted().allow_exec("python3");
+    assert!(restrictive_cap.authorize_exec(&direct_cmd).is_ok());
+
+    let repo_cmd = crate::commands::sandbox::resolve_sandbox_cmd(
+        true,
+        false,
+        &["python3".to_string(), "app.py".to_string()],
+    );
+    assert_eq!(repo_cmd[0], "/bin/sh");
+}
