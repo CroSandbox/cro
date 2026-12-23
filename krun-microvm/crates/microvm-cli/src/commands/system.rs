@@ -19,7 +19,10 @@ pub async fn handle_pull(image: String, data_dir: Option<PathBuf>) -> Result<()>
     println!("📦 Pulling image '{}'...", image);
     let reference = ImageReference::parse(&image)?;
     let (rootfs, config) = if reference.is_local_layout {
-        let layout_path = reference.layout_path.as_ref().unwrap();
+        let layout_path = reference
+            .layout_path
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Local OCI layout reference missing layout_path"))?;
         println!(
             "📂 Loading local OCI image layout from '{}'...",
             layout_path.display()

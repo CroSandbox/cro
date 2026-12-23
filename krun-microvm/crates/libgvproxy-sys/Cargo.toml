@@ -8,7 +8,6 @@ description = "CGO FFI bindings to gvproxy (gvisor-tap-vsock) user-space virtual
 links = "gvproxy"
 
 [dependencies]
-libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3.10"

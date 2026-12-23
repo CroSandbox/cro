@@ -266,7 +266,9 @@ fn parse_copy(args: &str) -> Result<Instruction> {
         bail!("COPY requires at least one source and a destination");
     }
 
-    let dest = paths.pop().unwrap();
+    let dest = paths
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("COPY requires at least one source and a destination"))?;
     let sources = paths;
 
     Ok(Instruction::Copy {
@@ -298,7 +300,9 @@ fn parse_add(args: &str) -> Result<Instruction> {
         bail!("ADD requires at least one source and a destination");
     }
 
-    let dest = paths.pop().unwrap();
+    let dest = paths
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("ADD requires at least one source and a destination"))?;
     let sources = paths;
 
     Ok(Instruction::Add {

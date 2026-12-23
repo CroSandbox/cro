@@ -6,7 +6,6 @@ description = "Safe and low-level FFI bindings to libkrun"
 license = "Apache-2.0"
 
 [dependencies]
-libc = { workspace = true }
 thiserror = { workspace = true }
 
 [build-dependencies]

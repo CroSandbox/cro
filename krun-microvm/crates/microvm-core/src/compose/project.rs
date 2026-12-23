@@ -110,8 +110,10 @@ impl ComposeProject {
                 if !self.spec.services.contains_key(dep) {
                     bail!("Service '{}' depends on undefined service '{}'", name, dep);
                 }
-                adj.get_mut(dep.as_str()).unwrap().push(name.as_str());
-                *in_degree.get_mut(name.as_str()).unwrap() += 1;
+                if let Some(dependents) = adj.get_mut(dep.as_str()) {
+                    dependents.push(name.as_str());
+                }
+                *in_degree.entry(name.as_str()).or_insert(0) += 1;
             }
         }
 
@@ -128,10 +130,11 @@ impl ComposeProject {
             order.push(u.to_string());
             if let Some(neighbors) = adj.get(u) {
                 for &v in neighbors {
-                    let deg = in_degree.get_mut(v).unwrap();
-                    *deg -= 1;
-                    if *deg == 0 {
-                        queue.push(v);
+                    if let Some(deg) = in_degree.get_mut(v) {
+                        *deg -= 1;
+                        if *deg == 0 {
+                            queue.push(v);
+                        }
                     }
                 }
             }

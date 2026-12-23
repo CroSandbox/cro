@@ -934,7 +934,7 @@ impl ProxyHttp for PingoraMicroVmGateway {
             if (path == normalized_prefix
                 || path.starts_with(&format!("{}/", normalized_prefix))
                 || path.starts_with(prefix))
-                && (matched.is_none() || prefix.len() > matched.unwrap().path_prefix.len())
+                && matched.is_none_or(|b| prefix.len() > b.path_prefix.len())
             {
                 matched = Some(backend);
             }
