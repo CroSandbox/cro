@@ -103,9 +103,12 @@ impl CredentialScope {
             }
         }
 
+        let norm_path = normalize_scope_path(path);
+
         // 3. Denied paths check (strict precedence)
         for denied in &self.denied_paths {
-            if path.starts_with(denied) {
+            let norm_denied = normalize_scope_path(denied);
+            if scope_path_matches(&norm_path, &norm_denied) {
                 bail!(
                     "Credential scope violation: secret '{}' is explicitly forbidden from path '{}' (denied rule: '{}')",
                     self.key,
@@ -117,10 +120,10 @@ impl CredentialScope {
 
         // 4. Allowed paths check
         if !self.allowed_paths.is_empty() {
-            let matched_path = self
-                .allowed_paths
-                .iter()
-                .any(|allowed| path.starts_with(allowed));
+            let matched_path = self.allowed_paths.iter().any(|allowed| {
+                let norm_allowed = normalize_scope_path(allowed);
+                scope_path_matches(&norm_path, &norm_allowed)
+            });
             if !matched_path {
                 bail!(
                     "Credential scope violation: secret '{}' cannot be used with path '{}' (allowed paths: {:?})",
@@ -133,6 +136,55 @@ impl CredentialScope {
 
         Ok(())
     }
+}
+
+fn normalize_scope_path(raw_path: &str) -> String {
+    let path_only = raw_path.split('?').next().unwrap_or(raw_path);
+    let bytes = path_only.as_bytes();
+    let mut decoded_bytes = Vec::with_capacity(bytes.len() + 1);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = &bytes[i + 1..i + 3];
+            if hex.eq_ignore_ascii_case(b"2e") {
+                decoded_bytes.push(b'.');
+                i += 3;
+                continue;
+            }
+            if hex.eq_ignore_ascii_case(b"2f") || hex.eq_ignore_ascii_case(b"5c") {
+                decoded_bytes.push(b'/');
+                i += 3;
+                continue;
+            }
+        }
+        if bytes[i] == b'\\' {
+            decoded_bytes.push(b'/');
+        } else {
+            decoded_bytes.push(bytes[i]);
+        }
+        i += 1;
+    }
+
+    let decoded = String::from_utf8_lossy(&decoded_bytes);
+    let abs = if decoded.starts_with('/') {
+        decoded.into_owned()
+    } else {
+        format!("/{}", decoded)
+    };
+    crate::security::lexical_normalize(std::path::Path::new(&abs))
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn scope_path_matches(norm_path: &str, norm_rule: &str) -> bool {
+    if norm_rule == "/" {
+        return true;
+    }
+    norm_path == norm_rule
+        || (norm_rule.ends_with('/') && norm_path.starts_with(norm_rule))
+        || norm_path
+            .strip_prefix(norm_rule)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Registry and authorizer managing credential scopes across multiple secrets.
@@ -239,6 +291,21 @@ mod tests {
         // Denied path takes precedence
         assert!(crm_scope
             .authorize("POST", "crm.internal", "/api/v1/customers/delete")
+            .is_err());
+
+        // Path traversal / percent-encoding bypass attempts must normalize cleanly
+        assert!(crm_scope
+            .authorize("GET", "crm.internal", "/api/v1/customers/../financials")
+            .is_err());
+        assert!(crm_scope
+            .authorize(
+                "POST",
+                "crm.internal",
+                "/api/v1/customers/%2e%2e/customers/delete"
+            )
+            .is_err());
+        assert!(crm_scope
+            .authorize("GET", "crm.internal", "/api/v1/customers-evil")
             .is_err());
     }
 }

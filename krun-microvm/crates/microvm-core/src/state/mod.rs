@@ -5,6 +5,70 @@ pub mod snapshot;
 pub mod store;
 pub mod types;
 
+fn load_instance_capability_policy(
+    instance_dir: &Path,
+) -> Result<Option<crate::capability::CapabilityPolicy>> {
+    let cfg_path = instance_dir.join("runner_config.json");
+    if !cfg_path.exists() {
+        return Ok(None);
+    }
+    let data = fs::read_to_string(&cfg_path).map_err(|e| {
+        anyhow::anyhow!(
+            "Security: failed reading instance policy config '{}': {}",
+            cfg_path.display(),
+            e
+        )
+    })?;
+    let cfg = serde_json::from_str::<crate::types::RunnerConfig>(&data).map_err(|e| {
+        anyhow::anyhow!(
+            "Security: failed parsing instance policy config '{}': {}",
+            cfg_path.display(),
+            e
+        )
+    })?;
+    Ok(cfg.capability_policy)
+}
+
+fn enforce_instance_state_mutation(instance_dir: &Path) -> Result<()> {
+    if let Some(policy) = load_instance_capability_policy(instance_dir)? {
+        policy.authorize_state_mutation()?;
+    }
+    Ok(())
+}
+
+fn enforce_instance_fs_access(
+    instance_dir: &Path,
+    guest_rel_path: &str,
+    mode: crate::capability::FsAccessMode,
+) -> Result<()> {
+    if let Some(policy) = load_instance_capability_policy(instance_dir)? {
+        let abs_guest = Path::new("/").join(guest_rel_path.trim_start_matches('/'));
+        policy.authorize_fs(&abs_guest, mode)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn populate_vm_resources_from_config(vm: &mut VmState) {
+    if vm.vcpus.is_none() || vm.memory_mib.is_none() {
+        for cfg_name in &["runner_config.json", ".krun_config.json"] {
+            let cfg_p = vm.instance_dir.join(cfg_name);
+            if let Ok(cfg_data) = fs::read_to_string(&cfg_p) {
+                if let Ok(runner_cfg) =
+                    serde_json::from_str::<crate::types::RunnerConfig>(&cfg_data)
+                {
+                    if vm.vcpus.is_none() {
+                        vm.vcpus = Some(runner_cfg.num_vcpus);
+                    }
+                    if vm.memory_mib.is_none() {
+                        vm.memory_mib = Some(runner_cfg.ram_mib);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -190,96 +254,40 @@ impl StateManager {
         if json_dir.exists() {
             let _ = store.migrate_from_json_dir(&json_dir);
         }
+        let compose_dir = data_dir.join("compose");
+        if compose_dir.exists() {
+            let _ = store.migrate_compose_from_dir(&compose_dir);
+        }
         Ok(store)
     }
 
     pub fn save(data_dir: &Path, state: &VmState) -> Result<PathBuf> {
-        let dir = Self::state_dir(data_dir);
-        let file_path = dir.join(format!("{}.json", state.id));
-        let data = serde_json::to_string_pretty(state)?;
-        atomic_write(&file_path, data.as_bytes())?;
+        crate::security::validate_identifier(&state.id, 64)?;
+        let store = Self::store(data_dir)?;
+        store.save_instance(state)?;
 
-        // Also persist in redb ACID storage
-        if let Ok(store) = Self::store(data_dir) {
-            let _ = store.save_instance(state);
+        let legacy_file = Self::state_dir(data_dir).join(format!("{}.json", state.id));
+        if legacy_file.exists() {
+            let _ = fs::remove_file(&legacy_file);
         }
 
-        Ok(file_path)
+        Ok(store.path().to_path_buf())
     }
 
     pub fn remove(data_dir: &Path, id: &str) -> Result<()> {
-        let file_path = Self::state_dir(data_dir).join(format!("{}.json", id));
-        if file_path.exists() {
-            let _ = fs::remove_file(file_path);
+        let legacy_file = Self::state_dir(data_dir).join(format!("{}.json", id));
+        if legacy_file.exists() {
+            let _ = fs::remove_file(legacy_file);
         }
 
-        // Also remove from redb ACID storage
-        if let Ok(store) = Self::store(data_dir) {
-            let _ = store.delete_instance(id);
-        }
-
+        let store = Self::store(data_dir)?;
+        let _ = store.delete_instance(id)?;
         Ok(())
     }
 
     pub fn list(data_dir: &Path) -> Result<Vec<VmState>> {
-        // Query redb ACID storage first
-        if let Ok(store) = Self::store(data_dir) {
-            if let Ok(instances) = store.list_instances() {
-                if !instances.is_empty() {
-                    return Ok(instances);
-                }
-            }
-        }
-
-        let dir = Self::state_dir(data_dir);
-        if !dir.exists() {
-            return Ok(Vec::new());
-        }
-
-        let mut vms = Vec::new();
-        for entry in fs::read_dir(&dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("json") {
-                if let Ok(content) = fs::read_to_string(&path) {
-                    if let Ok(mut vm) = serde_json::from_str::<VmState>(&content) {
-                        vm.status = if vm.is_process_alive() {
-                            if vm.status == VmStatus::Paused {
-                                VmStatus::Paused
-                            } else {
-                                VmStatus::Running
-                            }
-                        } else {
-                            VmStatus::Stopped
-                        };
-                        if vm.vcpus.is_none() || vm.memory_mib.is_none() {
-                            for cfg_name in &["runner_config.json", ".krun_config.json"] {
-                                let cfg_p = vm.instance_dir.join(cfg_name);
-                                if let Ok(cfg_data) = fs::read_to_string(&cfg_p) {
-                                    if let Ok(runner_cfg) =
-                                        serde_json::from_str::<crate::types::RunnerConfig>(
-                                            &cfg_data,
-                                        )
-                                    {
-                                        if vm.vcpus.is_none() {
-                                            vm.vcpus = Some(runner_cfg.num_vcpus);
-                                        }
-                                        if vm.memory_mib.is_none() {
-                                            vm.memory_mib = Some(runner_cfg.ram_mib);
-                                        }
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        vms.push(vm);
-                    }
-                }
-            }
-        }
-
-        vms.sort_by_key(|a| std::cmp::Reverse(a.created_at));
-        Ok(vms)
+        let store = Self::store(data_dir)?;
+        store.list_instances()
     }
 
     pub fn find(data_dir: &Path, id_or_pid: &str) -> Result<Option<VmState>> {
@@ -295,6 +303,7 @@ impl StateManager {
                 } else {
                     VmStatus::Stopped
                 };
+                populate_vm_resources_from_config(&mut vm);
                 return Ok(Some(vm));
             }
         }
@@ -438,6 +447,8 @@ impl StateManager {
             bail!("Cannot resize microVM '{}': process is not running", vm.id);
         }
 
+        enforce_instance_state_mutation(&vm.instance_dir)?;
+
         // Update runner_config.json and/or .krun_config.json if present in instance_dir
         for cfg_name in &["runner_config.json", ".krun_config.json"] {
             let cfg_path = vm.instance_dir.join(cfg_name);
@@ -452,8 +463,12 @@ impl StateManager {
                         if let Some(cpus) = vcpus {
                             runner_cfg.num_vcpus = cpus;
                         }
+                        runner_cfg.secrets.clear();
                         if let Ok(updated) = serde_json::to_string_pretty(&runner_cfg) {
-                            let _ = atomic_write(&cfg_path, updated.as_bytes());
+                            let _ = crate::security::atomic_write_private(
+                                &cfg_path,
+                                updated.as_bytes(),
+                            );
                         }
                     }
                 }
@@ -541,7 +556,8 @@ impl StateManager {
             }
         }
 
-        // Clean orphaned directories in instances/
+        // Clean orphaned directories in instances/ against canonical redb state
+        let store = Self::store(data_dir)?;
         let instances_dir = data_dir.join("instances");
         if instances_dir.exists() {
             for entry in fs::read_dir(&instances_dir)? {
@@ -549,8 +565,7 @@ impl StateManager {
                 let path = entry.path();
                 if path.is_dir() {
                     let id = entry.file_name().to_string_lossy().to_string();
-                    let state_file = Self::state_dir(data_dir).join(format!("{}.json", id));
-                    if !state_file.exists() {
+                    if store.get_instance(&id)?.is_none() {
                         let _ = fs::remove_dir_all(&path);
                         pruned_instances += 1;
                     }
@@ -585,6 +600,12 @@ impl StateManager {
                 v.id == id_or_pid || v.id.starts_with(id_or_pid) || v.pid.to_string() == id_or_pid
             })
             .ok_or_else(|| anyhow::anyhow!("MicroVM '{}' not found", id_or_pid))?;
+
+        enforce_instance_fs_access(
+            &vm.instance_dir,
+            guest_rel_path,
+            crate::capability::FsAccessMode::Write,
+        )?;
 
         let rootfs = vm.instance_dir.join("rootfs");
         let target_guest =
@@ -622,6 +643,12 @@ impl StateManager {
             })
             .ok_or_else(|| anyhow::anyhow!("MicroVM '{}' not found", id_or_pid))?;
 
+        enforce_instance_fs_access(
+            &vm.instance_dir,
+            guest_rel_path,
+            crate::capability::FsAccessMode::Read,
+        )?;
+
         let rootfs = vm.instance_dir.join("rootfs");
         let src_guest =
             crate::rootfs::tar_security::sanitize_tar_path(&rootfs, Path::new(guest_rel_path))?;
@@ -638,13 +665,34 @@ impl StateManager {
                 let parent = src_guest.parent().unwrap_or(&rootfs);
                 parent.join(&target)
             };
-            if !resolved.starts_with(&rootfs) {
-                bail!("Security violation: symlink resolves outside container rootfs");
-            }
-            resolved
+            let norm_resolved = crate::security::ensure_lexical_contained(&rootfs, &resolved)?;
+            let resolved_guest_rel = norm_resolved
+                .strip_prefix(crate::security::lexical_normalize(&rootfs))
+                .unwrap_or(&norm_resolved);
+            enforce_instance_fs_access(
+                &vm.instance_dir,
+                &resolved_guest_rel.to_string_lossy(),
+                crate::capability::FsAccessMode::Read,
+            )?;
+            norm_resolved
         } else {
             src_guest
         };
+
+        if let (Ok(canon_rootfs), Ok(canon_final)) =
+            (rootfs.canonicalize(), final_src.canonicalize())
+        {
+            if !canon_final.starts_with(&canon_rootfs) {
+                bail!("Security violation: resolved path escapes container rootfs");
+            }
+            if let Ok(rel) = canon_final.strip_prefix(&canon_rootfs) {
+                enforce_instance_fs_access(
+                    &vm.instance_dir,
+                    &rel.to_string_lossy(),
+                    crate::capability::FsAccessMode::Read,
+                )?;
+            }
+        }
 
         if !final_src.exists() && !final_src.is_symlink() {
             bail!(

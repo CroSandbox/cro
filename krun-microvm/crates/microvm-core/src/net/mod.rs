@@ -6,18 +6,27 @@ use std::path::{Path, PathBuf};
 
 pub mod approval;
 pub mod egress;
+pub mod filter;
 pub mod gateway;
 pub mod gvproxy;
 pub mod host_matcher;
+pub mod http_parse;
 pub mod injection;
 pub mod pingora;
+pub mod policy;
+pub mod secrets_sub;
+pub mod ssrf;
+pub mod token_budget;
 
 pub use crate::types::PortForward;
 pub use approval::{
     ApprovalPolicy, ApprovalStatus, ApprovalStore, ApprovalTrigger, PendingApproval,
     RequestSummarizer,
 };
-pub use egress::{EgressPolicy, EgressProxyServer, LlmTokenBudget, SecretSubstitution};
+pub use egress::{
+    EgressPolicy, EgressProxyConfig, EgressProxyServer, LlmTokenBudget, SecretSubstitution,
+};
+pub use filter::{EgressFilterEngine, FilterRejection};
 pub use gateway::VaultResolver;
 pub use gvproxy::{GvproxyConfig, GvproxyInstance};
 pub use host_matcher::{
@@ -372,7 +381,7 @@ pub fn inspect_microvm_network(
             port_forwards: cfg.port_forwards,
             allow_hosts: cfg.allow_hosts,
             metadata_blocked: !cfg.no_network,
-            secret_substitution_active: !cfg.secrets.is_empty(),
+            secret_substitution_active: !cfg.secret_keys.is_empty() || !cfg.secrets.is_empty(),
             token_budget: cfg.max_tokens,
             egress_proxy_port: cfg.proxy_port,
             unix_socket_path: unix_sock,

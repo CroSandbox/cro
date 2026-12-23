@@ -6,17 +6,26 @@
 //! Replaces loose `state/*.json` files with crash-safe, transactional B-tree tables
 //! for instances, snapshots, and runtime metadata, with automatic legacy migration.
 
+use crate::compose::ComposeProjectState;
 use crate::state::types::{SnapshotManifest, VmState, VmStatus};
 use anyhow::{Context, Result};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tracing::info;
+
+static OPEN_DBS: OnceLock<Mutex<HashMap<PathBuf, Weak<Database>>>> = OnceLock::new();
+
+fn open_db_registry() -> &'static Mutex<HashMap<PathBuf, Weak<Database>>> {
+    OPEN_DBS.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 pub const INSTANCES_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("instances");
 pub const SNAPSHOTS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("snapshots");
 pub const METADATA_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("metadata");
+pub const COMPOSE_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("compose");
 
 /// Embedded transactional ACID key-value store for microVM state.
 #[derive(Clone)]
@@ -27,28 +36,60 @@ pub struct RedbStore {
 
 impl RedbStore {
     /// Opens an existing `redb` database or creates a new one at `db_path`.
+    /// Reuses an active in-process `Database` handle via `Weak` cache so concurrent threads
+    /// share the same handle while still releasing the OS file lock as soon as all callers drop it.
     pub fn open_or_create(db_path: impl Into<PathBuf>) -> Result<Self> {
         let db_path = db_path.into();
         if let Some(parent) = db_path.parent() {
             fs::create_dir_all(parent)?;
         }
+        let cache_key = db_path
+            .parent()
+            .and_then(|p| p.canonicalize().ok())
+            .map(|p| p.join(db_path.file_name().unwrap_or_default()))
+            .unwrap_or_else(|| db_path.clone());
 
-        let db = Database::create(&db_path)
-            .with_context(|| format!("Failed to open or create redb database at {:?}", db_path))?;
+        for attempt in 0..50 {
+            let mut registry = open_db_registry().lock().unwrap_or_else(|e| e.into_inner());
+            registry.retain(|_, w| w.strong_count() > 0);
 
-        // Initialize tables within a write transaction
-        let write_txn = db.begin_write()?;
-        {
-            let _ = write_txn.open_table(INSTANCES_TABLE)?;
-            let _ = write_txn.open_table(SNAPSHOTS_TABLE)?;
-            let _ = write_txn.open_table(METADATA_TABLE)?;
+            if let Some(existing) = registry.get(&cache_key).and_then(Weak::upgrade) {
+                return Ok(Self {
+                    db: existing,
+                    db_path,
+                });
+            }
+
+            match Database::create(&db_path) {
+                Ok(raw_db) => {
+                    let created = Arc::new(raw_db);
+                    let write_txn = created.begin_write()?;
+                    {
+                        let _ = write_txn.open_table(INSTANCES_TABLE)?;
+                        let _ = write_txn.open_table(SNAPSHOTS_TABLE)?;
+                        let _ = write_txn.open_table(METADATA_TABLE)?;
+                        let _ = write_txn.open_table(COMPOSE_TABLE)?;
+                    }
+                    write_txn.commit()?;
+                    registry.insert(cache_key, Arc::downgrade(&created));
+                    return Ok(Self {
+                        db: created,
+                        db_path,
+                    });
+                }
+                Err(redb::DatabaseError::DatabaseAlreadyOpen) if attempt < 49 => {
+                    drop(registry);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("Failed to open or create redb database at {:?}", db_path)
+                    });
+                }
+            }
         }
-        write_txn.commit()?;
 
-        Ok(Self {
-            db: Arc::new(db),
-            db_path,
-        })
+        anyhow::bail!("Timed out acquiring redb database lock at {:?}", db_path)
     }
 
     /// Returns the filesystem path to the database file.
@@ -121,24 +162,7 @@ impl RedbStore {
                     VmStatus::Stopped
                 };
 
-                if vm.vcpus.is_none() || vm.memory_mib.is_none() {
-                    for cfg_name in &["runner_config.json", ".krun_config.json"] {
-                        let cfg_p = vm.instance_dir.join(cfg_name);
-                        if let Ok(cfg_data) = fs::read_to_string(&cfg_p) {
-                            if let Ok(runner_cfg) =
-                                serde_json::from_str::<crate::types::RunnerConfig>(&cfg_data)
-                            {
-                                if vm.vcpus.is_none() {
-                                    vm.vcpus = Some(runner_cfg.num_vcpus);
-                                }
-                                if vm.memory_mib.is_none() {
-                                    vm.memory_mib = Some(runner_cfg.ram_mib);
-                                }
-                                break;
-                            }
-                        }
-                    }
-                }
+                crate::state::populate_vm_resources_from_config(&mut vm);
 
                 states.push(vm);
             }
@@ -190,6 +214,7 @@ impl RedbStore {
         }
 
         let mut migrated = 0;
+        let mut migrated_paths = Vec::new();
         let write_txn = self.db.begin_write()?;
         {
             let mut table = write_txn.open_table(INSTANCES_TABLE)?;
@@ -204,6 +229,7 @@ impl RedbStore {
                                 table.insert(vm.id.as_str(), content.as_bytes())?;
                                 migrated += 1;
                             }
+                            migrated_paths.push(path);
                         }
                     }
                 }
@@ -221,6 +247,10 @@ impl RedbStore {
         }
         write_txn.commit()?;
 
+        for p in migrated_paths {
+            let _ = fs::remove_file(p);
+        }
+
         if migrated > 0 {
             info!(
                 "📦 Transparently migrated {} legacy JSON states into redb ACID storage",
@@ -228,6 +258,97 @@ impl RedbStore {
             );
         }
 
+        Ok(migrated)
+    }
+
+    pub fn save_compose_project(
+        &self,
+        project_name: &str,
+        state: &ComposeProjectState,
+    ) -> Result<()> {
+        crate::security::validate_identifier(project_name, 64)?;
+        let data = serde_json::to_vec(state)
+            .with_context(|| format!("Failed to serialize ComposeProjectState '{project_name}'"))?;
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(COMPOSE_TABLE)?;
+            table.insert(project_name, data.as_slice())?;
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    pub fn get_compose_project(&self, project_name: &str) -> Result<Option<ComposeProjectState>> {
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(COMPOSE_TABLE)?;
+        if let Some(val) = table.get(project_name)? {
+            let state: ComposeProjectState =
+                serde_json::from_slice(val.value()).with_context(|| {
+                    format!("Failed to deserialize ComposeProjectState '{project_name}'")
+                })?;
+            Ok(Some(state))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn list_compose_projects(&self) -> Result<Vec<ComposeProjectState>> {
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(COMPOSE_TABLE)?;
+        let mut projects = Vec::new();
+        for item in table.iter()? {
+            let (_k, val) = item?;
+            if let Ok(state) = serde_json::from_slice::<ComposeProjectState>(val.value()) {
+                projects.push(state);
+            }
+        }
+        projects.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(projects)
+    }
+
+    pub fn delete_compose_project(&self, project_name: &str) -> Result<bool> {
+        let write_txn = self.db.begin_write()?;
+        let removed = {
+            let mut table = write_txn.open_table(COMPOSE_TABLE)?;
+            let was_present = table.remove(project_name)?.is_some();
+            was_present
+        };
+        write_txn.commit()?;
+        Ok(removed)
+    }
+
+    pub fn migrate_compose_from_dir(&self, compose_dir: &Path) -> Result<usize> {
+        if !compose_dir.exists() {
+            return Ok(0);
+        }
+        let mut migrated = 0;
+        let mut paths_to_remove = Vec::new();
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(COMPOSE_TABLE)?;
+            for entry in fs::read_dir(compose_dir)? {
+                let entry = entry?;
+                let state_path = entry.path().join("project_state.json");
+                if state_path.is_file() {
+                    if let Ok(content) = fs::read_to_string(&state_path) {
+                        if let Ok(state) = serde_json::from_str::<ComposeProjectState>(&content) {
+                            if crate::security::validate_identifier(&state.name, 64).is_ok() {
+                                if table.get(state.name.as_str())?.is_none() {
+                                    table.insert(state.name.as_str(), content.as_bytes())?;
+                                    migrated += 1;
+                                }
+                                paths_to_remove.push(state_path);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        write_txn.commit()?;
+
+        for p in paths_to_remove {
+            let _ = fs::remove_file(p);
+        }
         Ok(migrated)
     }
 }

@@ -1,3 +1,7 @@
+use super::auth::{
+    build_auth_headers, fetch_token_from_www_authenticate, pinned_get_with_redirects,
+    DockerTokenResponse,
+};
 use super::cache::{CacheEntry, CacheKind};
 use super::digest::{sha256_hex, verify_sha256};
 use super::manifest::{parse_oci_config_from_json, ManifestIndex, SingleManifest};
@@ -5,20 +9,15 @@ use super::reference::ImageReference;
 use crate::config::OciConfig;
 use crate::rootfs::extract::extract_layer;
 use anyhow::{bail, Context, Result};
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, WWW_AUTHENTICATE};
-use serde::Deserialize;
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, WWW_AUTHENTICATE};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub struct OciClient {
-    http: reqwest::Client,
-}
-
-#[derive(Debug, Deserialize)]
-struct DockerTokenResponse {
-    token: Option<String>,
-    access_token: Option<String>,
+    connect_timeout: Duration,
+    request_timeout: Duration,
 }
 
 impl Default for OciClient {
@@ -30,14 +29,18 @@ impl Default for OciClient {
 impl OciClient {
     pub fn new() -> Self {
         Self {
-            http: reqwest::Client::builder()
-                .user_agent("krun-microvm/0.1.0")
-                .build()
-                .expect("Failed to build HTTP client"),
+            connect_timeout: Duration::from_secs(30),
+            request_timeout: Duration::from_secs(300),
         }
     }
 
-    /// Pulls an arbitrary OCI artifact (e.g. model weights, dataset, toolchain) into cache_base/artifacts/<digest>.
+    async fn get_pinned(&self, url_str: &str, headers: &HeaderMap) -> Result<reqwest::Response> {
+        let url = reqwest::Url::parse(url_str)
+            .with_context(|| format!("Invalid OCI request URL '{url_str}'"))?;
+        pinned_get_with_redirects(url, headers, self.connect_timeout, self.request_timeout).await
+    }
+
+    /// Pulls an arbitrary OCI artifact (e.g. model weights, dataset, toolchain) into `cache_base/artifacts/<digest>`.
     pub async fn pull_artifact(
         &self,
         reference: &ImageReference,
@@ -46,7 +49,7 @@ impl OciClient {
         super::artifact::pull_artifact_impl(self, reference, cache_base).await
     }
 
-    /// Pulls a CNCF ModelPack artifact into cache_base/models/<digest>.
+    /// Pulls a CNCF ModelPack artifact into `cache_base/models/<digest>`.
     pub async fn pull_model(
         &self,
         reference: &ImageReference,
@@ -59,7 +62,7 @@ impl OciClient {
     pub(crate) async fn get_token(&self, reference: &ImageReference) -> Result<Option<String>> {
         // 1. Probe the registry /v2/ endpoint to receive standard Www-Authenticate challenge
         let ping_url = format!("https://{}/v2/", reference.registry);
-        if let Ok(resp) = self.http.get(&ping_url).send().await {
+        if let Ok(resp) = self.get_pinned(&ping_url, &HeaderMap::new()).await {
             if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
                 if let Some(auth_hdr) = resp.headers().get(WWW_AUTHENTICATE) {
                     if let Ok(hdr_str) = auth_hdr.to_str() {
@@ -79,7 +82,7 @@ impl OciClient {
                 "https://auth.docker.io/token?service=registry.docker.io&scope=repository:{}:pull",
                 reference.repository
             );
-            if let Ok(resp) = self.http.get(&url).send().await {
+            if let Ok(resp) = self.get_pinned(&url, &HeaderMap::new()).await {
                 if resp.status().is_success() {
                     let body: DockerTokenResponse = resp.json().await?;
                     return Ok(body.token.or(body.access_token));
@@ -93,7 +96,7 @@ impl OciClient {
                 "https://ghcr.io/token?service=ghcr.io&scope=repository:{}:pull",
                 reference.repository
             );
-            if let Ok(resp) = self.http.get(&url).send().await {
+            if let Ok(resp) = self.get_pinned(&url, &HeaderMap::new()).await {
                 if resp.status().is_success() {
                     let body: DockerTokenResponse = resp.json().await?;
                     return Ok(body.token.or(body.access_token));
@@ -104,65 +107,23 @@ impl OciClient {
         Ok(None)
     }
 
-    /// Parses RFC 7235 Www-Authenticate header and fetches a bearer token from the indicated realm.
+    /// Parses RFC 7235 Www-Authenticate header and safely fetches a bearer token.
     async fn token_from_www_authenticate(
         &self,
         auth_hdr: &str,
         reference: &ImageReference,
     ) -> Result<Option<String>> {
-        let auth_hdr = auth_hdr.trim();
-        if !auth_hdr.starts_with("Bearer ") && !auth_hdr.starts_with("bearer ") {
-            return Ok(None);
-        }
-        let params_part = &auth_hdr[7..];
-        let mut realm = None;
-        let mut service = None;
-        let mut scope = None;
-
-        for part in params_part.split(',') {
-            if let Some((k, v)) = part.split_once('=') {
-                let key = k.trim();
-                let val = v.trim().trim_matches('"');
-                match key {
-                    "realm" => realm = Some(val.to_string()),
-                    "service" => service = Some(val.to_string()),
-                    "scope" => scope = Some(val.to_string()),
-                    _ => {}
-                }
-            }
-        }
-
-        let realm_url = match realm {
-            Some(r) => r,
-            None => return Ok(None),
-        };
-
-        let mut req = self.http.get(&realm_url);
-        if let Some(s) = service {
-            req = req.query(&[("service", s)]);
-        }
-        let final_scope =
-            scope.unwrap_or_else(|| format!("repository:{}:pull", reference.repository));
-        req = req.query(&[("scope", final_scope)]);
-
-        let resp = req.send().await?;
-        if resp.status().is_success() {
-            let body: DockerTokenResponse = resp.json().await?;
-            return Ok(body.token.or(body.access_token));
-        }
-
-        Ok(None)
+        fetch_token_from_www_authenticate(
+            auth_hdr,
+            reference,
+            self.connect_timeout,
+            self.request_timeout,
+        )
+        .await
     }
 
-    fn auth_headers(&self, token: Option<&str>) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        if let Some(t) = token {
-            headers.insert(
-                AUTHORIZATION,
-                HeaderValue::from_str(&format!("Bearer {}", t)).unwrap(),
-            );
-        }
-        headers
+    fn auth_headers(&self, token: Option<&str>) -> Result<HeaderMap> {
+        build_auth_headers(token)
     }
 
     /// Pulls the image and returns the path to the cached, extracted rootfs along with its OCI configuration.
@@ -271,6 +232,17 @@ impl OciClient {
         reference: &ImageReference,
         token: Option<&str>,
     ) -> Result<(SingleManifest, String)> {
+        let base_url = format!("https://{}", reference.registry);
+        self.fetch_manifest_with_base(&base_url, reference, token)
+            .await
+    }
+
+    async fn fetch_manifest_with_base(
+        &self,
+        base_url: &str,
+        reference: &ImageReference,
+        token: Option<&str>,
+    ) -> Result<(SingleManifest, String)> {
         let target_tag_or_digest = if let Some(ref d) = reference.digest {
             d.as_str()
         } else {
@@ -278,12 +250,14 @@ impl OciClient {
         };
 
         let manifest_url = format!(
-            "https://{}/v2/{}/manifests/{}",
-            reference.registry, reference.repository, target_tag_or_digest
+            "{}/v2/{}/manifests/{}",
+            base_url.trim_end_matches('/'),
+            reference.repository,
+            target_tag_or_digest
         );
 
-        let mut headers = self.auth_headers(token);
-        headers.insert(
+        let mut active_headers = self.auth_headers(token)?;
+        active_headers.insert(
             ACCEPT,
             HeaderValue::from_static(
                 "application/vnd.docker.distribution.manifest.v2+json, \
@@ -293,19 +267,14 @@ impl OciClient {
             ),
         );
 
-        let mut resp = self
-            .http
-            .get(&manifest_url)
-            .headers(headers.clone())
-            .send()
-            .await?;
+        let mut resp = self.get_pinned(&manifest_url, &active_headers).await?;
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             if let Some(auth_hdr) = resp.headers().get(WWW_AUTHENTICATE) {
                 if let Ok(hdr_str) = auth_hdr.to_str() {
                     if let Ok(Some(tok)) =
                         self.token_from_www_authenticate(hdr_str, reference).await
                     {
-                        let mut retry_headers = self.auth_headers(Some(&tok));
+                        let mut retry_headers = self.auth_headers(Some(&tok))?;
                         retry_headers.insert(
                             ACCEPT,
                             HeaderValue::from_static(
@@ -315,12 +284,8 @@ impl OciClient {
                                  application/vnd.oci.image.index.v1+json",
                             ),
                         );
-                        resp = self
-                            .http
-                            .get(&manifest_url)
-                            .headers(retry_headers)
-                            .send()
-                            .await?;
+                        active_headers = retry_headers;
+                        resp = self.get_pinned(&manifest_url, &active_headers).await?;
                     }
                 }
             }
@@ -376,12 +341,14 @@ impl OciClient {
                 };
 
                 sha256_hex(chosen_digest)?;
-                // Fetch the concrete single manifest for this platform
+                // Fetch the concrete single manifest using the active authenticated headers
                 let child_url = format!(
-                    "https://{}/v2/{}/manifests/{}",
-                    reference.registry, reference.repository, chosen_digest
+                    "{}/v2/{}/manifests/{}",
+                    base_url.trim_end_matches('/'),
+                    reference.repository,
+                    chosen_digest
                 );
-                let child_resp = self.http.get(&child_url).headers(headers).send().await?;
+                let child_resp = self.get_pinned(&child_url, &active_headers).await?;
                 let child_resp = child_resp.error_for_status()?;
                 let child_bytes = child_resp.bytes().await?;
                 verify_sha256(chosen_digest, &child_bytes)?;
@@ -418,16 +385,16 @@ impl OciClient {
             reference.registry, reference.repository, digest
         );
 
-        let headers = self.auth_headers(token);
-        let mut resp = self.http.get(&url).headers(headers).send().await?;
+        let headers = self.auth_headers(token)?;
+        let mut resp = self.get_pinned(&url, &headers).await?;
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             if let Some(auth_hdr) = resp.headers().get(WWW_AUTHENTICATE) {
                 if let Ok(hdr_str) = auth_hdr.to_str() {
                     if let Ok(Some(tok)) =
                         self.token_from_www_authenticate(hdr_str, reference).await
                     {
-                        let retry_headers = self.auth_headers(Some(&tok));
-                        resp = self.http.get(&url).headers(retry_headers).send().await?;
+                        let retry_headers = self.auth_headers(Some(&tok))?;
+                        resp = self.get_pinned(&url, &retry_headers).await?;
                     }
                 }
             }
@@ -446,25 +413,138 @@ impl OciClient {
 
 #[cfg(test)]
 mod tests {
+    use super::super::auth::parse_www_authenticate;
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[test]
     fn test_parse_www_authenticate_header() {
         let hdr = r#"Bearer realm="https://quay.io/v2/auth",service="quay.io""#;
-        let mut realm = None;
-        let mut service = None;
-        for part in hdr["Bearer ".len()..].split(',') {
-            if let Some((k, v)) = part.split_once('=') {
-                let key = k.trim();
-                let val = v.trim().trim_matches('"');
-                if key == "realm" {
-                    realm = Some(val.to_string());
-                }
-                if key == "service" {
-                    service = Some(val.to_string());
-                }
-            }
-        }
-        assert_eq!(realm.as_deref(), Some("https://quay.io/v2/auth"));
+        let (realm, service, scope) = parse_www_authenticate(hdr).unwrap();
+        assert_eq!(realm, "https://quay.io/v2/auth");
         assert_eq!(service.as_deref(), Some("quay.io"));
+        assert!(scope.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_oci_pinned_get_blocks_ssrf_redirect_to_metadata() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        });
+
+        let client = OciClient::new();
+        let err = client
+            .get_pinned(&format!("http://{}/v2/", addr), &HeaderMap::new())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Insecure")
+                || err.contains("169.254.169.254")
+                || err.contains("Cloud metadata")
+                || err.contains("Restricted"),
+            "expected SSRF redirect rejection, got: {err}"
+        );
+
+        let https_err = super::super::auth::validate_oci_url_static(
+            "https://169.254.169.254/latest/meta-data",
+            "OCI redirect target",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(https_err.contains("169.254.169.254") || https_err.contains("Cloud metadata"));
+    }
+
+    #[tokio::test]
+    async fn test_oci_multiarch_manifest_retry_preserves_bearer_token() {
+        use sha2::{Digest, Sha256};
+
+        let child_json = br#"{"schemaVersion":2,"config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","size":2},"layers":[]}"#;
+        let child_digest = format!("sha256:{:x}", Sha256::digest(child_json));
+        let index_json = format!(
+            r#"{{"schemaVersion":2,"manifests":[{{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"{}","size":{},"platform":{{"os":"linux","architecture":"arm64"}}}},{{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"{}","size":{},"platform":{{"os":"linux","architecture":"amd64"}}}}]}}"#,
+            child_digest,
+            child_json.len(),
+            child_digest,
+            child_json.len()
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let idx_body = index_json.clone();
+                let child_body = child_json.to_vec();
+                let child_d = child_digest.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let has_tok = req.contains("Authorization: Bearer child-manifest-token")
+                        || req.contains("authorization: Bearer child-manifest-token");
+                    if req.starts_with("GET /token") {
+                        let body = r#"{"token":"child-manifest-token"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if req.starts_with("GET /v2/org/app/manifests/latest") {
+                        if has_tok {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.oci.image.index.v1+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                idx_body.len(),
+                                idx_body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else {
+                            let resp = format!(
+                                "HTTP/1.1 401 Unauthorized\r\nWww-Authenticate: Bearer realm=\"http://127.0.0.1:{}/token\",service=\"test\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                port
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                    } else if req.starts_with(&format!("GET /v2/org/app/manifests/{}", child_d)) {
+                        if has_tok {
+                            let mut resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.oci.image.manifest.v1+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                child_body.len()
+                            )
+                            .into_bytes();
+                            resp.extend_from_slice(&child_body);
+                            let _ = sock.write_all(&resp).await;
+                        } else {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = OciClient::new();
+        let reference = ImageReference::parse("127.0.0.1/org/app:latest").unwrap();
+        let (_manifest, got_digest) = client
+            .fetch_manifest_with_base(&format!("http://127.0.0.1:{}", port), &reference, None)
+            .await
+            .expect("multi-arch child manifest fetch must reuse 401 bearer token");
+        assert!(got_digest.starts_with("sha256:"));
     }
 }

@@ -44,19 +44,19 @@ pub struct RunArgs {
     #[arg(short = 'p', long = "port")]
     pub ports: Vec<String>,
 
-    /// Mount host directory via VirtioFS: <host_path>:<tag>[:ro]
+    /// Mount host directory via VirtioFS: `<host_path>:<tag>[:ro]`
     #[arg(short = 'v', long = "volume")]
     pub volumes: Vec<String>,
 
-    /// Attach an OCI artifact (models, datasets, blobs) via VirtioFS: <reference>:<tag>[:ro]
+    /// Attach an OCI artifact (models, datasets, blobs) via VirtioFS: `<reference>:<tag>[:ro]`
     #[arg(long = "artifact")]
     pub artifacts: Vec<String>,
 
-    /// Attach a CNCF ModelPack AI model via VirtioFS with auto-DAX memory mapping: <model_ref_or_dir>[:<mount_path>]
+    /// Attach a CNCF ModelPack AI model via VirtioFS with auto-DAX memory mapping: `<model_ref_or_dir>[:<mount_path>]`
     #[arg(long = "model")]
     pub models: Vec<String>,
 
-    /// Mount an isolated Copy-on-Write (CoW) sandbox of a host directory: <host_path>:<tag>
+    /// Mount an isolated Copy-on-Write (CoW) sandbox of a host directory: `<host_path>:<tag>`
     #[arg(long = "workspace-cow")]
     pub workspace_cow: Vec<String>,
 
@@ -188,7 +188,7 @@ pub struct RunArgs {
     #[arg(long = "firmware")]
     pub firmware: Option<PathBuf>,
 
-    /// Attach block disk image: <path> or <id>:<path>[:ro]
+    /// Attach block disk image: `<path>` or `<id>:<path>[:ro]`
     #[arg(long = "disk")]
     pub disks: Vec<String>,
 
@@ -215,6 +215,10 @@ pub struct RunArgs {
     /// Size of POSIX shared memory (/dev/shm) mounted inside the guest (e.g. 64m, 512m, 2g; default: 64m)
     #[arg(long = "shm-size")]
     pub shm_size: Option<String>,
+
+    /// Path to a JSON CapabilityPolicy file restricting filesystem, exec, and network capabilities
+    #[arg(long = "capability-policy")]
+    pub capability_policy: Option<PathBuf>,
 
     /// Enable Apple Silicon Rosetta 2 for Linux x86_64 ELF execution
     #[arg(long)]
@@ -251,7 +255,7 @@ pub enum Commands {
         #[arg(long = "cmdline", alias = "params")]
         cmdline: Option<String>,
 
-        /// Attach block disk image: <path> or <id>:<path>[:ro]
+        /// Attach block disk image: `<path>` or `<id>:<path>[:ro]`
         #[arg(long = "disk")]
         disks: Vec<String>,
 
@@ -325,6 +329,10 @@ pub enum Commands {
         /// Size of POSIX shared memory (/dev/shm) mounted inside the guest (e.g. 64m, 512m, 2g; default: 64m)
         #[arg(long = "shm-size")]
         shm_size: Option<String>,
+
+        /// Path to a JSON CapabilityPolicy file overriding the default hardened agent policy
+        #[arg(long = "capability-policy")]
+        capability_policy: Option<PathBuf>,
 
         /// Custom data cache directory
         #[arg(long)]
@@ -473,10 +481,10 @@ pub enum Commands {
 
     /// Copy files/folders between host and a microVM
     Cp {
-        /// Source path (e.g. ./file.txt or <vm-id>:<path>)
+        /// Source path (e.g. `./file.txt` or `<vm-id>:<path>`)
         src: String,
 
-        /// Destination path (e.g. <vm-id>:<path> or ./file.txt)
+        /// Destination path (e.g. `<vm-id>:<path>` or `./file.txt`)
         dest: String,
 
         /// Custom data cache directory
@@ -1297,7 +1305,7 @@ pub enum DomainCommands {
         #[arg(short = 'p', long, default_value_t = 8080)]
         port: u16,
 
-        /// Bind address (defaults to 0.0.0.0 on macOS or 127.0.0.1 on Linux)
+        /// Bind address (defaults to 127.0.0.1)
         #[arg(long)]
         addr: Option<String>,
 

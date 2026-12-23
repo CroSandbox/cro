@@ -14,8 +14,8 @@ use std::process::{Command, Stdio};
 use crate::args::DomainCommands;
 use crate::utils::default_data_dir;
 use microvm_core::{
-    list_active_domains, query_micro_dns, run_domain_router, setup_macos_resolver,
-    DomainRouterConfig,
+    is_loopback_bind_addr, list_active_domains, query_micro_dns, run_domain_router,
+    setup_macos_resolver, DomainRouterConfig,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -108,13 +108,13 @@ async fn handle_start(
         }
     }
 
-    let bind_addr = addr.clone().unwrap_or_else(|| {
-        if cfg!(target_os = "macos") {
-            "0.0.0.0".to_string()
-        } else {
-            "127.0.0.1".to_string()
-        }
-    });
+    let bind_addr = addr.clone().unwrap_or_else(|| "127.0.0.1".to_string());
+    if !is_loopback_bind_addr(&bind_addr) {
+        eprintln!(
+            "⚠️  Security warning: binding domain router to non-loopback address '{}' exposes local port binding on non-loopback interfaces.",
+            bind_addr
+        );
+    }
 
     if detach {
         let exe = std::env::current_exe().context("Failed to get current executable path")?;

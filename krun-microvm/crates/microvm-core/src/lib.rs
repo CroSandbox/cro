@@ -16,6 +16,7 @@ pub mod preflight;
 pub mod protocol;
 pub mod rootfs;
 pub mod secrets;
+pub mod security;
 pub mod serve;
 pub mod state;
 pub mod tty;
@@ -35,10 +36,10 @@ pub use compose::{
     K8sMicroVmSpec, Manifest, OverlayEndpoint, ServiceSpec,
 };
 pub use domain::{
-    extract_routing_keys, generate_404_html, list_active_domains, query_micro_dns, rank_port,
-    resolve_domain, run_domain_router, sanitize_domain_label, select_best_forward_host_port,
-    setup_macos_resolver, DomainMapping, DomainRouterConfig, MicroDnsHandle, MicroDnsServer,
-    NOT_WEB, WEB_PORTS,
+    extract_routing_keys, generate_404_html, is_loopback_bind_addr, list_active_domains,
+    query_micro_dns, rank_port, resolve_domain, run_domain_router, sanitize_domain_label,
+    select_best_forward_host_port, setup_macos_resolver, DomainMapping, DomainRouterConfig,
+    MicroDnsHandle, MicroDnsServer, NOT_WEB, WEB_PORTS,
 };
 pub use error::{ComposeError, MicroVmError, NetError, SecurityError, StateError, VmError};
 pub use machine::{

@@ -303,7 +303,14 @@ impl Task for KrunTask {
                 let exec_res = if vsock_sock.exists() || parent.bundle.join("agent.port").exists() {
                     microvm_core::exec_in_microvm(&vsock_sock, &rootfs, &exec_req).await
                 } else {
-                    microvm_core::exec_in_guest_rootfs(&rootfs, &exec_req).await
+                    tracing::error!(
+                        container_id = %req.id(),
+                        "No live guest exec transport (vsock-exec.sock or agent.port) found; refusing unsandboxed host execution"
+                    );
+                    Err(anyhow::anyhow!(
+                        "Guest exec transport unavailable for container '{}': failing closed instead of running on host",
+                        req.id()
+                    ))
                 };
                 let (code, out, err) = match exec_res {
                     Ok(resp) => (resp.exit_code as u32, resp.stdout, resp.stderr),
@@ -1201,7 +1208,7 @@ mod tests {
         use std::fs;
         let dir = tempfile::tempdir().unwrap();
         let rootfs = dir.path().join("rootfs");
-        fs::create_dir_all(&rootfs).unwrap();
+        std::fs::create_dir_all(&rootfs).unwrap();
 
         let config_json = r#"{
             "ociVersion": "1.0.2",
@@ -1228,7 +1235,7 @@ mod tests {
         use std::fs;
         let dir = tempfile::tempdir().unwrap();
         let rootfs = dir.path().join("rootfs");
-        fs::create_dir_all(&rootfs).unwrap();
+        std::fs::create_dir_all(&rootfs).unwrap();
 
         let config_json = r#"{
             "ociVersion": "1.0.2",
@@ -1290,5 +1297,70 @@ mod tests {
 
         // Instance should be removed
         assert!(task.instances.lock().await.get("container-1").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_exec_fails_closed_without_guest_exec_transport() {
+        let dir = tempfile::tempdir().unwrap();
+        let rootfs = dir.path().join("rootfs");
+        std::fs::create_dir_all(&rootfs).unwrap();
+
+        let task = KrunTask::new(Arc::new(ExitSignal::default()));
+        let parent_inst = TaskInstance {
+            id: "sandbox-no-exec".to_string(),
+            pid: 9999,
+            bundle: dir.path().to_path_buf(),
+            stdin: String::new(),
+            stdout: String::new(),
+            stderr: String::new(),
+            terminal: false,
+            status: Status::RUNNING,
+            exit_status: None,
+            exited_at: None,
+            vm: None,
+            stream_handle: None,
+            stdin_handle: None,
+            container_type: None,
+            sandbox_id: None,
+        };
+        task.instances
+            .lock()
+            .await
+            .insert("sandbox-no-exec".to_string(), parent_inst);
+
+        let stderr_fifo = dir.path().join("exec.stderr");
+        let exec_inst = ExecInstance {
+            task_id: "sandbox-no-exec".to_string(),
+            exec_id: "exec-1".to_string(),
+            stdin: String::new(),
+            stdout: String::new(),
+            stderr: stderr_fifo.to_string_lossy().to_string(),
+            terminal: false,
+            cmd: vec!["/bin/id".to_string()],
+            env: Vec::new(),
+            workdir: None,
+            status: Status::CREATED,
+            exit_status: None,
+            exited_at: None,
+        };
+        task.exec_instances
+            .lock()
+            .await
+            .insert("exec-1".to_string(), exec_inst);
+
+        let ctx = TtrpcContext {
+            timeout_nano: 0,
+            mh: containerd_shim_protos::ttrpc::MessageHeader::default(),
+            metadata: HashMap::new(),
+        };
+        let mut req = StartRequest::new();
+        req.set_id("exec-1".to_string());
+
+        let _ = task.start(&ctx, req).await.unwrap();
+        let execs = task.exec_instances.lock().await;
+        let finished = execs.get("exec-1").unwrap();
+        assert_eq!(finished.exit_status, Some(126));
+        let stderr = std::fs::read_to_string(&stderr_fifo).unwrap();
+        assert!(stderr.contains("failing closed instead of running on host"));
     }
 }
