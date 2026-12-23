@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
 #[command(name = "microvm")]
+#[command(version)]
 #[command(
     about = "Run OCI container images in hardware-isolated microVMs with libkrun",
     long_about = None
@@ -211,6 +212,10 @@ pub struct RunArgs {
     /// Memory balloon free page reporting mode (default, replace; default: default)
     #[arg(long = "balloon-reporting")]
     pub balloon_reporting: Option<String>,
+
+    /// Path to a libkrun TEE configuration file for confidential VMs (AMD SEV, Intel TDX, AWS Nitro)
+    #[arg(long = "tee-config")]
+    pub tee_config: Option<PathBuf>,
 
     /// Size of POSIX shared memory (/dev/shm) mounted inside the guest (e.g. 64m, 512m, 2g; default: 64m)
     #[arg(long = "shm-size")]

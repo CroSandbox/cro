@@ -60,6 +60,14 @@ fn validate_common_sandbox_paths(cfg: &RunnerConfig) -> Result<()> {
             anyhow::bail!("Disk path does not exist for sandbox: {}", d.path.display());
         }
     }
+    if let Some(ref tee_path) = cfg.tee_config_file {
+        if !tee_path.exists() {
+            anyhow::bail!(
+                "TEE config file does not exist for sandbox: {}",
+                tee_path.display()
+            );
+        }
+    }
     Ok(())
 }
 
@@ -307,7 +315,7 @@ fn apply_linux_sandbox(cfg: &RunnerConfig) -> Result<()> {
 }
 
 fn boot_payload_paths(cfg: &RunnerConfig) -> Vec<&Path> {
-    match &cfg.boot_payload {
+    let mut paths = match &cfg.boot_payload {
         Some(BootPayload::Kernel(k)) => {
             let mut v = vec![k.kernel_path.as_path()];
             if let Some(ref initrd) = k.initramfs {
@@ -318,7 +326,11 @@ fn boot_payload_paths(cfg: &RunnerConfig) -> Vec<&Path> {
         Some(BootPayload::Firmware(f)) => vec![f.firmware_path.as_path()],
         Some(BootPayload::Unikernel(u)) => vec![u.kernel_path.as_path()],
         Some(BootPayload::Oci) | None => Vec::new(),
+    };
+    if let Some(ref tee_path) = cfg.tee_config_file {
+        paths.push(tee_path.as_path());
     }
+    paths
 }
 
 fn is_dedicated_runtime_dir(parent: &Path) -> bool {
@@ -549,6 +561,7 @@ mod tests {
             fs_overlays: vec![],
             smbios_oem_strings: vec![],
             balloon_reporting_mode: None,
+            tee_config_file: None,
         };
 
         assert!(apply_sandbox(&cfg).is_ok());
@@ -597,6 +610,7 @@ mod tests {
             fs_overlays: vec![],
             smbios_oem_strings: vec![],
             balloon_reporting_mode: None,
+            tee_config_file: None,
         };
 
         // Run kernel-enforced sandbox inside forked child so parent test process remains unsandboxed

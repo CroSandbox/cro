@@ -62,6 +62,7 @@ pub async fn handle_run(run: RunArgs) -> Result<()> {
         disk_parallel_reads,
         disk_read_pool_size,
         balloon_reporting,
+        tee_config,
         shm_size,
         rosetta,
         platform,
@@ -126,6 +127,10 @@ pub async fn handle_run(run: RunArgs) -> Result<()> {
         let mode: microvm_core::types::FreePageReportingMode =
             br.parse().map_err(|e: String| anyhow::anyhow!(e))?;
         builder = builder.balloon_reporting_mode(mode);
+    }
+
+    if let Some(ref tee_path) = tee_config {
+        builder = builder.tee_config_file(tee_path.clone());
     }
 
     builder = builder

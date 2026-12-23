@@ -269,3 +269,8 @@ int krun_add_vsock(unsigned int ctx_id, unsigned int tsi_features) {
     return 0;
 }
 
+int krun_set_tee_config_file(unsigned int ctx_id, const char *filepath) {
+    (void)ctx_id; (void)filepath;
+    return 0;
+}
+

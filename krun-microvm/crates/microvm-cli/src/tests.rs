@@ -1739,3 +1739,23 @@ fn test_truncate_str_multibyte_utf8_does_not_panic() {
     );
     assert_eq!(repo_cmd[0], "/bin/sh");
 }
+
+#[test]
+fn test_cli_parse_run_tee_config() {
+    let cli = Cli::try_parse_from([
+        "microvm",
+        "run",
+        "--tee-config",
+        "/etc/cro/tee.json",
+        "alpine:latest",
+    ])
+    .expect("should parse --tee-config");
+
+    match cli.command {
+        Commands::Run(run) => {
+            assert_eq!(run.tee_config, Some(PathBuf::from("/etc/cro/tee.json")));
+            assert_eq!(run.image, "alpine:latest");
+        }
+        other => panic!("expected Run command, got {:?}", other),
+    }
+}

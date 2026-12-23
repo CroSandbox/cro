@@ -72,6 +72,8 @@ pub enum KrunError {
     SetKernel(i32),
     #[error("Failed to set firmware, error code: {0}")]
     SetFirmware(i32),
+    #[error("Failed to set TEE config file, error code: {0}")]
+    SetTeeConfigFile(i32),
     #[error("Failed to disable implicit console, error code: {0}")]
     DisableImplicitConsole(i32),
     #[error("Failed to add serial console default, error code: {0}")]
@@ -211,6 +213,7 @@ pub mod ffi {
             cmdline: *const c_char,
         ) -> i32;
         pub fn krun_set_firmware(ctx_id: u32, firmware_path: *const c_char) -> i32;
+        pub fn krun_set_tee_config_file(ctx_id: u32, filepath: *const c_char) -> i32;
         pub fn krun_set_root(ctx_id: u32, root_path: *const c_char) -> i32;
         pub fn krun_set_exec(
             ctx_id: u32,
@@ -661,6 +664,17 @@ impl KrunContext {
         Ok(())
     }
 
+    /// Configures a Trusted Execution Environment (TEE) config file for confidential VMs
+    /// (e.g., AMD SEV, Intel TDX, or AWS Nitro Enclaves).
+    pub fn set_tee_config_file<P: AsRef<Path>>(&mut self, filepath: P) -> Result<(), KrunError> {
+        let c_path = path_to_cstring(filepath.as_ref())?;
+        let rc = unsafe { ffi::krun_set_tee_config_file(self.ctx_id, c_path.as_ptr()) };
+        if rc != 0 {
+            return Err(KrunError::SetTeeConfigFile(rc));
+        }
+        Ok(())
+    }
+
     pub fn disable_implicit_console(&mut self) -> Result<(), KrunError> {
         let rc = unsafe { ffi::krun_disable_implicit_console(self.ctx_id) };
         if rc != 0 {
@@ -1051,6 +1065,10 @@ mod tests {
         assert_eq!(
             format!("{}", KrunError::AddVsock(-12)),
             "Failed to add vsock device, error code: -12"
+        );
+        assert_eq!(
+            format!("{}", KrunError::SetTeeConfigFile(-13)),
+            "Failed to set TEE config file, error code: -13"
         );
     }
 

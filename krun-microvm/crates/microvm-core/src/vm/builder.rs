@@ -68,6 +68,7 @@ pub struct MicroVmBuilder {
     pub(crate) fs_overlays: Vec<FsOverlayEntry>,
     pub(crate) smbios_oem_strings: Vec<String>,
     pub(crate) balloon_reporting_mode: Option<FreePageReportingMode>,
+    pub(crate) tee_config_file: Option<PathBuf>,
     pub(crate) rosetta: bool,
     pub(crate) platform: Option<String>,
     pub(crate) instance_id: Option<String>,
@@ -130,6 +131,7 @@ impl MicroVmBuilder {
             fs_overlays: Vec::new(),
             smbios_oem_strings: Vec::new(),
             balloon_reporting_mode: None,
+            tee_config_file: None,
             rosetta: false,
             platform: None,
             instance_id: None,
@@ -303,6 +305,12 @@ impl MicroVmBuilder {
 
     pub fn balloon_reporting_mode(mut self, mode: FreePageReportingMode) -> Self {
         self.balloon_reporting_mode = Some(mode);
+        self
+    }
+
+    /// Configures a Trusted Execution Environment (TEE) config file for confidential VMs.
+    pub fn tee_config_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.tee_config_file = Some(path.into());
         self
     }
 
