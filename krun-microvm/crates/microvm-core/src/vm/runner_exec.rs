@@ -13,7 +13,18 @@ use tokio::process::{Child, Command};
 
 impl MicroVmBuilder {
     /// Prepares kernel payload transparently compressing raw AArch64 payloads on macOS Apple Silicon.
-    pub(crate) fn prepare_boot_payload(&self, instance_dir: &Path) -> Option<BootPayload> {
+    pub(crate) fn prepare_boot_payload(
+        &self,
+        #[cfg_attr(
+            not(all(target_os = "macos", target_arch = "aarch64")),
+            allow(unused_variables)
+        )]
+        instance_dir: &Path,
+    ) -> Option<BootPayload> {
+        #[cfg_attr(
+            not(all(target_os = "macos", target_arch = "aarch64")),
+            allow(unused_mut)
+        )]
         let mut final_boot_payload = self.boot_payload.clone();
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if let Some(BootPayload::Kernel(ref mut k)) = final_boot_payload {

@@ -1,6 +1,6 @@
 module gvproxy-bridge
 
-go 1.27.3
+go 1.27.5
 
 require (
 	github.com/containers/gvisor-tap-vsock v0.8.7
