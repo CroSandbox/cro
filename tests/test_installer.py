@@ -104,6 +104,83 @@ class InstallerTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Unknown option", result.stderr)
 
+    def test_prefix_equals_syntax(self):
+        alt_prefix = self.root / "alt-bin"
+        target = self.workspace / "target/release"
+        target.mkdir(parents=True)
+        for name in BINARIES:
+            binary = target / name
+            binary.write_text("#!/usr/bin/env bash\nexit 0\n")
+            binary.chmod(0o755)
+        result = subprocess.run(
+            [
+                "bash",
+                str(self.root / "install.sh"),
+                "--skip-deps",
+                "--skip-submodules",
+                "--no-sign",
+                "--no-build",
+                f"--prefix={alt_prefix}",
+            ],
+            cwd=self.root.parent,
+            env={**os.environ, "PATH": str(self.commands) + os.pathsep + os.environ["PATH"]},
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((alt_prefix / "microvm").exists())
+        self.assertEqual(os.readlink(alt_prefix / "cro"), "microvm")
+
+    def test_nested_nonexistent_prefix_creates_without_sudo(self):
+        nested_prefix = self.root / "deep" / "nested" / "bin"
+        target = self.workspace / "target/release"
+        target.mkdir(parents=True)
+        for name in BINARIES:
+            binary = target / name
+            binary.write_text("#!/usr/bin/env bash\nexit 0\n")
+            binary.chmod(0o755)
+        result = subprocess.run(
+            [
+                "bash",
+                str(self.root / "install.sh"),
+                "--skip-deps",
+                "--skip-submodules",
+                "--no-sign",
+                "--no-build",
+                "--prefix",
+                str(nested_prefix),
+            ],
+            cwd=self.root.parent,
+            env={**os.environ, "PATH": str(self.commands) + os.pathsep + os.environ["PATH"]},
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((nested_prefix / "microvm").exists())
+
+    def test_dry_run_makes_no_changes(self):
+        result = self.invoke("--dry-run", "--no-build")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Dry run complete", result.stdout)
+        self.assertEqual(list(self.prefix.iterdir()), [])
+
+    def test_uninstall_removes_installed_binaries(self):
+        for name in (*BINARIES, "cro"):
+            f = self.prefix / name
+            f.write_text("#!/usr/bin/env bash\nexit 0\n")
+            f.chmod(0o755)
+        dry = self.invoke("--uninstall", "--dry-run")
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("Would remove", dry.stdout)
+        self.assertEqual(len(list(self.prefix.iterdir())), len(BINARIES) + 1)
+
+        real = self.invoke("--uninstall")
+        self.assertEqual(real.returncode, 0, real.stderr)
+        self.assertIn("Removed", real.stdout)
+        self.assertEqual(list(self.prefix.iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()

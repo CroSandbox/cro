@@ -372,6 +372,16 @@ fn run_vm(
             })?;
     }
 
+    // Configure Trusted Execution Environment (TEE) if specified (fail-closed)
+    if let Some(ref tee_path) = cfg.tee_config_file {
+        ctx.set_tee_config_file(tee_path).with_context(|| {
+            format!(
+                "Failed to configure TEE from '{}' (ensure libkrun is built with TEE support)",
+                tee_path.display()
+            )
+        })?;
+    }
+
     // Configure in-memory virtual filesystem overlays
     for overlay in &cfg.fs_overlays {
         ctx.add_fs_overlay_file(

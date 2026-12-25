@@ -121,6 +121,7 @@ impl MicroVmBuilder {
             fs_overlays: self.fs_overlays.clone(),
             smbios_oem_strings: self.smbios_oem_strings.clone(),
             balloon_reporting_mode: self.balloon_reporting_mode,
+            tee_config_file: self.tee_config_file.clone(),
         };
 
         let runner_cfg_path = instance_dir.join("runner_config.json");

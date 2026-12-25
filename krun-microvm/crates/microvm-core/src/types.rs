@@ -439,6 +439,9 @@ pub struct RunnerConfig {
     pub smbios_oem_strings: Vec<String>,
     #[serde(default)]
     pub balloon_reporting_mode: Option<FreePageReportingMode>,
+    /// Optional path to a libkrun TEE configuration JSON file (AMD SEV, Intel TDX, AWS Nitro).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tee_config_file: Option<PathBuf>,
 }
 
 fn default_true() -> bool {
@@ -628,13 +631,18 @@ mod tests {
                 "cache_policy": "always",
                 "permission_semantics": "simplified"
             }],
-            "balloon_reporting_mode": "replace"
+            "balloon_reporting_mode": "replace",
+            "tee_config_file": "/etc/cro/tee.json"
         }"#;
 
         let cfg: RunnerConfig = serde_json::from_str(json).expect("should deserialize");
         assert_eq!(
             cfg.balloon_reporting_mode,
             Some(FreePageReportingMode::Replace)
+        );
+        assert_eq!(
+            cfg.tee_config_file,
+            Some(PathBuf::from("/etc/cro/tee.json"))
         );
         assert!(cfg.disks[0].parallel_reads);
         assert_eq!(cfg.disks[0].read_pool_size, Some(4));
@@ -653,6 +661,10 @@ mod tests {
         assert_eq!(
             cfg2.balloon_reporting_mode,
             Some(FreePageReportingMode::Replace)
+        );
+        assert_eq!(
+            cfg2.tee_config_file,
+            Some(PathBuf::from("/etc/cro/tee.json"))
         );
     }
 
