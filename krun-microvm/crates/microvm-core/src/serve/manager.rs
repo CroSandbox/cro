@@ -454,8 +454,8 @@ impl ServeManager {
         println!("   Base API URL:     {}", base_url);
         println!("   Chat Completions: {}", chat_url);
         println!("   Models Endpoint:  {}", models_url);
-        if let Some(key) = api_key {
-            println!("   API Key Auth:     Bearer {}", key);
+        if api_key.is_some() {
+            println!("   API Key Auth:     Enabled (Bearer token configured)");
         } else {
             println!("   API Key Auth:     Disabled (Open access on loopback)");
         }
